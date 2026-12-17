@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, type User } from "firebase/auth";
-import { BookOpen, FolderLock, Loader2, Mic, Search, Square } from "lucide-react";
+import { BookOpen, FolderLock, Mic, Search, Square } from "lucide-react";
 import { auth } from "./lib/firebase";
 import { recordQuestionInFirestore } from "./lib/questionsService";
 import { AnswerView } from "./components/AnswerView";
@@ -55,13 +55,9 @@ export default function App() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isRecording, setIsRecording] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
 
   useEffect(() => {
@@ -109,6 +105,13 @@ export default function App() {
 
         if (!payload.found) {
           setNotFoundMessage(payload.message);
+          if (payload.pendingRecord) {
+            try {
+              await recordQuestionInFirestore(payload.pendingRecord);
+            } catch {
+              // Keep pending message visible even if Firestore write hits temporary issue
+            }
+          }
           return;
         }
 
@@ -175,13 +178,6 @@ export default function App() {
     void askQuestion(queryText);
   };
 
-  const stopMediaTracks = useCallback(() => {
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-      mediaStreamRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
     return () => {
       if (speechRecRef.current) {
@@ -191,115 +187,10 @@ export default function App() {
           // Ignore
         }
       }
-      if (
-        mediaRecorderRef.current &&
-        mediaRecorderRef.current.state !== "inactive"
-      ) {
-        mediaRecorderRef.current.stop();
-      }
-      stopMediaTracks();
     };
-  }, [stopMediaTracks]);
+  }, []);
 
-  const startMediaRecorderFallback = async () => {
-    if (
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== "function" ||
-      typeof MediaRecorder === "undefined"
-    ) {
-      setMicError("آپ کے براؤزر میں مائیکروفون ریکارڈنگ کی سہولت دستیاب نہیں ہے۔");
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      audioChunksRef.current = [];
-
-      const preferredTypes = [
-        "audio/webm;codecs=opus",
-        "audio/webm",
-        "audio/mp4",
-        "audio/ogg",
-      ];
-      const supportedType = preferredTypes.find((t) =>
-        MediaRecorder.isTypeSupported(t)
-      );
-      const recorder = supportedType
-        ? new MediaRecorder(stream, { mimeType: supportedType })
-        : new MediaRecorder(stream);
-
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        stopMediaTracks();
-        const mimeType = recorder.mimeType || "audio/webm";
-        const blob = new Blob(audioChunksRef.current, { type: mimeType });
-        audioChunksRef.current = [];
-
-        if (blob.size < 400) {
-          setMicError("آواز بہت مختصر تھی۔ براہِ کرم مائیک دبا کر واضح سوال بولیں۔");
-          return;
-        }
-
-        setIsTranscribing(true);
-        try {
-          const base64 = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              const result = String(reader.result ?? "");
-              const comma = result.indexOf(",");
-              if (comma === -1) {
-                reject(new Error("آڈیو پڑھنے میں خرابی ہوئی۔"));
-                return;
-              }
-              resolve(result.slice(comma + 1));
-            };
-            reader.onerror = () => reject(new Error("آڈیو پڑھنے میں خرابی ہوئی۔"));
-            reader.readAsDataURL(blob);
-          });
-
-          const res = await fetch("/api/transcribe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ audioBase64: base64, mimeType }),
-          });
-          const payload = (await res.json()) as { text?: string; error?: string };
-          if (!res.ok || !payload.text) {
-            throw new Error(
-              payload.error || "آواز کو تحریر میں بدلنے میں دشواری پیش آئی۔"
-            );
-          }
-
-          setQueryText(payload.text);
-          void askQuestion(payload.text);
-        } catch (err) {
-          setMicError(
-            err instanceof Error
-              ? err.message
-              : "آواز کو تحریر میں بدلنے میں دشواری پیش آئی۔"
-          );
-        } finally {
-          setIsTranscribing(false);
-        }
-      };
-
-      recorder.start();
-      setIsRecording(true);
-    } catch {
-      stopMediaTracks();
-      setIsRecording(false);
-      setMicError("مائیکروفون کی اجازت نہیں ملی۔ براہِ کرم براؤزر میں مائیک کی اجازت دیں۔");
-    }
-  };
-
-  const handleToggleMic = async () => {
+  const handleToggleMic = () => {
     setMicError(null);
 
     if (isRecording) {
@@ -311,73 +202,71 @@ export default function App() {
         }
         speechRecRef.current = null;
       }
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state !== "inactive") {
-        recorder.stop();
-      }
       setIsRecording(false);
       return;
     }
 
     const SpeechCtor = getSpeechRecognitionCtor();
-    if (SpeechCtor) {
-      try {
-        const rec = new SpeechCtor();
-        rec.lang = "ur-PK";
-        rec.interimResults = false;
-        rec.maxAlternatives = 1;
-        rec.continuous = false;
-        speechRecRef.current = rec;
-
-        rec.onresult = (event) => {
-          const transcript = String(
-            event.results?.[0]?.[0]?.transcript ?? ""
-          ).trim();
-          if (transcript) {
-            setIsRecording(false);
-            speechRecRef.current = null;
-            setQueryText(transcript);
-            void askQuestion(transcript);
-          }
-        };
-
-        rec.onerror = (event) => {
-          speechRecRef.current = null;
-          setIsRecording(false);
-          const code = event?.error;
-          if (code === "not-allowed" || code === "audio-capture") {
-            setMicError(
-              "مائیکروفون کی اجازت نہیں ملی۔ براہِ کرم براؤزر میں مائیک کی اجازت دیں۔"
-            );
-            return;
-          }
-          if (
-            code === "network" ||
-            code === "service-not-allowed" ||
-            code === "language-not-supported"
-          ) {
-            void startMediaRecorderFallback();
-            return;
-          }
-          if (code !== "aborted") {
-            setMicError("آواز واضح سنائی نہیں دی۔ براہِ کرم دوبارہ بولیں۔");
-          }
-        };
-
-        rec.onend = () => {
-          speechRecRef.current = null;
-          setIsRecording(false);
-        };
-
-        rec.start();
-        setIsRecording(true);
-        return;
-      } catch {
-        speechRecRef.current = null;
-      }
+    if (!SpeechCtor) {
+      setMicError(
+        "اس براؤزر میں مائیکروفون سے اردو لکھنے کی سہولت دستیاب نہیں ہے، براہِ کرم سوال ٹائپ کریں۔"
+      );
+      return;
     }
 
-    await startMediaRecorderFallback();
+    try {
+      const rec = new SpeechCtor();
+      rec.lang = "ur-PK";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.continuous = false;
+      speechRecRef.current = rec;
+
+      rec.onresult = (event) => {
+        const transcript = String(
+          event.results?.[0]?.[0]?.transcript ?? ""
+        ).trim();
+        if (transcript) {
+          setIsRecording(false);
+          speechRecRef.current = null;
+          setQueryText(transcript);
+          void askQuestion(transcript);
+        }
+      };
+
+      rec.onerror = (event) => {
+        speechRecRef.current = null;
+        setIsRecording(false);
+        const code = event?.error;
+        if (code === "not-allowed" || code === "audio-capture") {
+          setMicError(
+            "مائیکروفون کی اجازت نہیں ملی۔ براہِ کرم براؤزر میں مائیک کی اجازت دیں۔"
+          );
+          return;
+        }
+        if (code === "service-not-allowed" || code === "language-not-supported") {
+          setMicError(
+            "اس براؤزر میں مائیکروفون سے اردو لکھنے کی سہولت دستیاب نہیں ہے، براہِ کرم سوال ٹائپ کریں۔"
+          );
+          return;
+        }
+        if (code !== "aborted") {
+          setMicError("آواز واضح سنائی نہیں دی۔ براہِ کرم دوبارہ بولیں۔");
+        }
+      };
+
+      rec.onend = () => {
+        speechRecRef.current = null;
+        setIsRecording(false);
+      };
+
+      rec.start();
+      setIsRecording(true);
+    } catch {
+      speechRecRef.current = null;
+      setIsRecording(false);
+      setMicError("مائیکروفون شروع کرنے میں دشواری پیش آئی، براہِ کرم سوال ٹائپ کریں۔");
+    }
   };
 
   return (
@@ -435,8 +324,6 @@ export default function App() {
                   placeholder={
                     isRecording
                       ? "بولیں، آپ کی آواز سنی جا رہی ہے..."
-                      : isTranscribing
-                      ? "آواز کو تحریر میں بدلا جا رہا ہے..."
                       : "اپنا سوال یہاں لکھیں..."
                   }
                   aria-label="اپنا سوال یہاں لکھیں"
@@ -445,8 +332,8 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => void handleToggleMic()}
-                  disabled={isTranscribing || loading}
+                  onClick={handleToggleMic}
+                  disabled={loading}
                   aria-label={isRecording ? "ریکارڈنگ بند کریں" : "مائیک سے سوال بولیں"}
                   title={isRecording ? "ریکارڈنگ بند کریں" : "مائیک سے سوال بولیں"}
                   className={`ml-1.5 min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
@@ -455,9 +342,7 @@ export default function App() {
                       : "bg-[#FBF9F5] hover:bg-[#E7E2D8] text-[#0F5132] border border-[#D6CEBE]"
                   } disabled:opacity-50 disabled:cursor-not-allowed`}
                 >
-                  {isTranscribing ? (
-                    <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
-                  ) : isRecording ? (
+                  {isRecording ? (
                     <Square className="w-4 h-4 fill-current" aria-hidden="true" />
                   ) : (
                     <Mic className="w-5 h-5" aria-hidden="true" />
@@ -467,7 +352,7 @@ export default function App() {
 
               <button
                 type="submit"
-                disabled={loading || isRecording || isTranscribing || !queryText.trim()}
+                disabled={loading || isRecording || !queryText.trim()}
                 className="min-h-[48px] px-7 py-2.5 rounded-xl bg-[#0F5132] hover:bg-[#0B3D25] disabled:bg-stone-300 disabled:cursor-not-allowed text-white text-base font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 جواب حاصل کریں

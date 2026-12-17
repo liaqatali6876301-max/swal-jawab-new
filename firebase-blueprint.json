@@ -16,7 +16,8 @@
           "maxLength": 500
         },
         "topicId": {
-          "type": "integer"
+          "type": "integer",
+          "description": "Topic ID (1-304) or 0 when pending answer."
         },
         "topicTitle": {
           "type": "string",

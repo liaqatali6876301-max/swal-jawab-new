@@ -64,7 +64,7 @@ service cloud.firestore {
       ]) &&
       data.questionText is string && data.questionText.size() >= 2 && data.questionText.size() <= 500 &&
       data.normalizedKey is string && data.normalizedKey.size() >= 2 && data.normalizedKey.size() <= 500 &&
-      data.topicId is int && data.topicId >= 1 && data.topicId <= 304 &&
+      data.topicId is int && data.topicId >= 0 && data.topicId <= 304 &&
       data.topicTitle is string && data.topicTitle.size() >= 2 && data.topicTitle.size() <= 120 &&
       data.hissaNumber is int && data.hissaNumber >= 1 && data.hissaNumber <= 20 &&
       data.answerSummary is string && data.answerSummary.size() >= 2 && data.answerSummary.size() <= 4000 &&

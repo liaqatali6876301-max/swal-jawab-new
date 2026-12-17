@@ -3,28 +3,11 @@ import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
-import { GoogleGenAI } from "@google/genai";
-import {
-  bookIndex,
-  cleanQuestionText,
-  normalizeUrdu,
-  tokenizeUrdu,
-} from "./server/bookIndex.ts";
+import { bookIndex, cleanQuestionText } from "./server/bookIndex.ts";
+import { writeBaharDataJsFile } from "./server/buildBaharData.ts";
 import { TOPICS } from "./server/topics.ts";
 
 const PORT = 3000;
-const NOT_FOUND_MESSAGE = "اس سوال کا جواب موجود نہیں ہے";
-
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-});
-
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-});
 
 const DATA_DIR = path.resolve(process.cwd(), "server/data");
 const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, "admin_auth.json");
@@ -92,156 +75,30 @@ function isValidAdminToken(authHeader: string | undefined): boolean {
   return true;
 }
 
-const COMPACT_TOPIC_LIST = TOPICS.map((t) => `${t.id}. ${t.title}`).join("\n");
-
-async function identifyTopicForQuestion(question: string): Promise<{
-  belongsToBook: boolean;
-  topicId: number;
-  keywords: string[];
-}> {
-  const interaction = await ai.interactions.create({
-    model: "gemini-4-hydrogen",
-    system_instruction: `آپ اسلامی فقہ اور عقائد کی کتاب کے موضوعات کی درجہ بندی کرنے والے ماہر ہیں۔
-صارف کے اردو سوال کو پڑھ کر فیصلہ کریں کہ آیا یہ سوال نیچے دیے گئے ۳۰۴ موضوعات میں سے کسی موضوع سے متعلق ہے یا نہیں۔
-اگر سوال غیر متعلقہ ہو (جیسے موسم، کھیل، سیاست، پروگرامنگ، ذاتی گپ شپ وغیرہ) یا ان ۳۰۴ موضوعات میں نہ آتا ہو تو belongsToBook کو false رکھیں اور topicId کو 0 رکھیں۔
-اگر متعلقہ ہو تو سب سے درست topicId (1 سے 304) اور اس موضوع کے ۳ سے ۶ اہم اردو/فقہی الفاظ keywords میں دیں۔`,
-    input: `۳۰۴ موضوعات کی فہرست:
-${COMPACT_TOPIC_LIST}
-
-سوال: ${question}`,
-    generation_config: { thinking_level: "low" },
-    store: false,
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          belongsToBook: { type: "boolean" },
-          topicId: { type: "integer" },
-          keywords: {
-            type: "array",
-            items: { type: "string" },
-          },
-        },
-        required: ["belongsToBook", "topicId", "keywords"],
-      },
-    },
-  });
-
-  const parsed = JSON.parse(interaction.output_text || "{}") as {
-    belongsToBook?: boolean;
-    topicId?: number;
-    keywords?: string[];
-  };
-
-  return {
-    belongsToBook: Boolean(parsed.belongsToBook),
-    topicId: Number(parsed.topicId ?? 0),
-    keywords: Array.isArray(parsed.keywords)
-      ? parsed.keywords.map((k) => String(k))
-      : [],
-  };
-}
-
-async function generateGroundedAnswer(
-  question: string,
-  topicId: number,
-  topicTitle: string,
-  defaultHissa: number,
-  passages: string[]
-): Promise<{
-  foundInText: boolean;
-  easyExplanation: string;
-  quranVerse: string;
-  hadithRef: string;
-  hissaNumber: number;
-}> {
-  const contextText = passages.join("\n\n---\n\n");
-
-  const interaction = await ai.interactions.create({
-    model: "gemini-4-hydrogen",
-    system_instruction: `آپ کا کام صرف اور صرف نیچے دیے گئے کتاب کے اصل ٹیکسٹ سے جواب دینا ہے۔
-
-سخت قوانین:
-۱۔ جواب صرف اور صرف دیے گئے کتابی متن کی بنیاد پر دیں۔ اگر اس سوال کا جواب دیے گئے کتابی متن میں موجود نہ ہو تو foundInText کو false کر دیں اور کوئی اندازہ یا اپنی طرف سے جواب ہرگز نہ بنائیں۔
-۲۔ اگر جواب کتابی متن میں موجود ہو تو درج ذیل ترتیب کے مطابق فیلڈز بھریں:
-   - easyExplanation: پہلے مسئلہ انتہائی آسان، صاف اور عام فہم اردو میں سمجھائیں۔
-   - quranVerse: اگر دیے گئے کتابی متن میں اس مسئلے سے متعلق کوئی قرآنی آیت (یا اس کا ترجمہ) واقعی موجود ہو تو وہی آیت اور ترجمہ لکھیں؛ اگر متن میں آیت نہ ہو تو اسے بالکل خالی "" رکھیں۔ اپنی طرف سے کوئی آیت ہرگز نہ بنائیں۔
-   - hadithRef: اگر دیے گئے کتابی متن میں اس مسئلے سے متعلق کوئی حدیث یا اس کا حوالہ (راوی یا کتاب کے نام سمیت جیسا متن میں ہو) واقعی موجود ہو تو وہ لکھیں؛ اگر متن میں حدیث نہ ہو تو اسے بالکل خالی "" رکھیں۔ اپنی طرف سے کوئی حدیث ہرگز نہ بنائیں۔
-   - hissaNumber: حصہ نمبر (1 سے 20 کے درمیان؛ اگر متن میں واضح حصہ نمبر نظر آئے تو وہ، ورنہ ${defaultHissa})۔`,
-    input: `موضوع نمبر: ${topicId} (${topicTitle})
-صارف کا سوال: ${question}
-
-کتابی متن:
-${contextText}`,
-    generation_config: { thinking_level: "low" },
-    store: false,
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          foundInText: { type: "boolean" },
-          easyExplanation: { type: "string" },
-          quranVerse: { type: "string" },
-          hadithRef: { type: "string" },
-          hissaNumber: { type: "integer" },
-        },
-        required: [
-          "foundInText",
-          "easyExplanation",
-          "quranVerse",
-          "hadithRef",
-          "hissaNumber",
-        ],
-      },
-    },
-  });
-
-  const parsed = JSON.parse(interaction.output_text || "{}") as {
-    foundInText?: boolean;
-    easyExplanation?: string;
-    quranVerse?: string;
-    hadithRef?: string;
-    hissaNumber?: number;
-  };
-
-  const hissaNum = Number(parsed.hissaNumber);
-  const validHissa =
-    Number.isInteger(hissaNum) && hissaNum >= 1 && hissaNum <= 20
-      ? hissaNum
-      : defaultHissa;
-
-  return {
-    foundInText: Boolean(parsed.foundInText),
-    easyExplanation: String(parsed.easyExplanation ?? "").trim(),
-    quranVerse: String(parsed.quranVerse ?? "").trim(),
-    hadithRef: String(parsed.hadithRef ?? "").trim(),
-    hissaNumber: validHissa,
-  };
-}
-
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  // Block public direct access to raw book text assets
+  // Block public direct access to raw book text and local data files
   app.use("/assets/aistudio", (_req, res) => {
     res.status(403).json({ error: "کتاب کی اصل فائل تک رسائی کی اجازت نہیں ہے۔" });
   });
+  app.use("/bahar-e-shariat-data.js", (_req, res) => {
+    res.status(403).json({ error: "اس فائل تک براہِ راست رسائی کی اجازت نہیں ہے۔" });
+  });
+  app.use("/server", (_req, res) => {
+    res.status(403).json({ error: "اس فولڈر تک براہِ راست رسائی کی اجازت نہیں ہے۔" });
+  });
 
   try {
-    bookIndex.ensureLoaded();
+    await bookIndex.ensureLoaded();
   } catch (err) {
-    console.error("Failed to load book index:", err);
+    console.error("Failed to load local bahar-e-shariat-data.js:", err);
   }
 
   app.post("/api/ask", async (req, res) => {
     const rawQuestion = String(req.body?.question ?? "").trim();
     const cleanedQuestion = cleanQuestionText(rawQuestion);
-    const normalizedKey = normalizeUrdu(cleanedQuestion);
 
     if (!cleanedQuestion || cleanedQuestion.length < 2) {
       res.status(400).json({ error: "براہِ کرم اپنا سوال تحریر کریں۔" });
@@ -255,143 +112,26 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: "سرور پر API کلید دستیاب نہیں ہے۔ براہِ کرم ترتیبات چیک کریں۔",
-      });
-      return;
-    }
-
     try {
-      const classification = await identifyTopicForQuestion(cleanedQuestion);
-      if (
-        !classification.belongsToBook ||
-        classification.topicId < 1 ||
-        classification.topicId > 304
-      ) {
-        res.json({ found: false, message: NOT_FOUND_MESSAGE });
-        return;
-      }
-
-      const topic = TOPICS.find((t) => t.id === classification.topicId);
-      if (!topic) {
-        res.json({ found: false, message: NOT_FOUND_MESSAGE });
-        return;
-      }
-
-      const searchTerms = [
-        ...tokenizeUrdu(cleanedQuestion),
-        ...classification.keywords.flatMap((k) => tokenizeUrdu(k)),
-      ];
-      const passages = bookIndex.search(searchTerms, topic.title, 10);
-
-      if (passages.length === 0) {
-        res.json({ found: false, message: NOT_FOUND_MESSAGE });
-        return;
-      }
-
-      const grounded = await generateGroundedAnswer(
-        cleanedQuestion,
-        topic.id,
-        topic.title,
-        topic.hissa,
-        passages
-      );
-
-      if (!grounded.foundInText || !grounded.easyExplanation) {
-        res.json({ found: false, message: NOT_FOUND_MESSAGE });
-        return;
-      }
-
-      const questionId = crypto
-        .createHash("sha256")
-        .update(normalizedKey || cleanedQuestion)
-        .digest("hex")
-        .slice(0, 32);
-
-      const sourceLine = `ماخذ: موضوع نمبر ${topic.id} (${topic.title}) اور حصہ نمبر ${grounded.hissaNumber}`;
-
-      res.json({
-        found: true,
-        questionId,
-        questionText: cleanedQuestion,
-        normalizedKey: normalizedKey || cleanedQuestion,
-        topicId: topic.id,
-        topicTitle: topic.title,
-        hissaNumber: grounded.hissaNumber,
-        answerSummary: grounded.easyExplanation,
-        quranVerse: grounded.quranVerse,
-        hadithRef: grounded.hadithRef,
-        sourceLine,
-      });
+      const result = await bookIndex.answerQuestion(cleanedQuestion);
+      res.json(result);
     } catch (err) {
-      console.error("Error processing question:", err);
+      console.error("Error processing local question:", err);
       res.status(500).json({
-        error: "سوال کا جواب تیار کرتے وقت خرابی پیش آئی۔ براہِ کرم دوبارہ کوشش کریں۔",
+        error: "سوال تلاش کرتے وقت خرابی پیش آئی۔ براہِ کرم دوبارہ کوشش کریں۔",
       });
     }
   });
 
-  app.post("/api/transcribe", async (req, res) => {
-    const audioBase64 =
-      typeof req.body?.audioBase64 === "string" ? req.body.audioBase64.trim() : "";
-    const rawMime =
-      typeof req.body?.mimeType === "string" ? req.body.mimeType.trim() : "";
-    const cleanMime = rawMime.split(";")[0]?.trim() || "audio/webm";
-
-    if (!audioBase64 || audioBase64.length < 32) {
-      res.status(400).json({ error: "آواز ریکارڈ نہیں ہو سکی۔ براہِ کرم دوبارہ کوشش کریں۔" });
-      return;
-    }
-
-    if (!cleanMime.startsWith("audio/")) {
-      res.status(400).json({ error: "غلط آڈیو فارمیٹ۔" });
-      return;
-    }
-
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: "سرور پر API کلید دستیاب نہیں ہے۔ براہِ کرم ترتیبات چیک کریں۔",
-      });
-      return;
-    }
-
-    try {
-      const interaction = await audioAi.interactions.create({
-        model: "gemini-3.5-transcribe",
-        input: [
-          {
-            type: "audio",
-            data: audioBase64,
-            mime_type: cleanMime,
-          },
-          {
-            type: "text",
-            text: "Transcribe this Urdu spoken question accurately into standard Urdu script (اردو رسم الخط). Return only the spoken question text without any explanation.",
-          },
-        ],
-        store: false,
-      });
-
-      const transcribed = String(interaction.output_text ?? "").trim();
-      if (!transcribed) {
-        res.status(422).json({
-          error: "آواز واضح سنائی نہیں دی۔ براہِ کرم دوبارہ بولیں۔",
-        });
-        return;
-      }
-
-      res.json({ text: transcribed });
-    } catch (err) {
-      console.error("Audio transcription error:", err);
-      res.status(500).json({
-        error: "آواز کو تحریر میں بدلنے میں دشواری پیش آئی۔ براہِ کرم دوبارہ کوشش کریں۔",
-      });
-    }
-  });
-
-  app.get("/api/admin/status", (req, res) => {
+  app.get("/api/admin/status", async (req, res) => {
     const authenticated = isValidAdminToken(req.headers.authorization);
+    if (authenticated) {
+      try {
+        await bookIndex.ensureLoaded();
+      } catch {
+        // Ignore load error here
+      }
+    }
     res.json({
       authenticated,
       needsSetup: needsAdminSetup(),
@@ -404,10 +144,11 @@ async function startServer() {
       res.status(401).json({ error: "صرف ایڈمن کو اس فہرست تک رسائی حاصل ہے۔" });
       return;
     }
-    res.json({ topics: TOPICS });
+    const loadedTopics = bookIndex.getTopics();
+    res.json({ topics: loadedTopics.length > 0 ? loadedTopics : TOPICS });
   });
 
-  app.post("/api/admin/setup", (req, res) => {
+  app.post("/api/admin/setup", async (req, res) => {
     if (!needsAdminSetup()) {
       res.status(409).json({
         error: "ایڈمن پاسورڈ پہلے ہی مقرر کیا جا چکا ہے۔",
@@ -432,6 +173,7 @@ async function startServer() {
         JSON.stringify({ salt, hash }),
         { encoding: "utf8", flag: "wx" }
       );
+      await bookIndex.ensureLoaded();
       const token = createAdminSession();
       res.json({
         token,
@@ -445,7 +187,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/admin/login", (req, res) => {
+  app.post("/api/admin/login", async (req, res) => {
     if (needsAdminSetup()) {
       res.status(400).json({
         error: "پہلے ایڈمن پاسورڈ مقرر کریں۔",
@@ -460,6 +202,7 @@ async function startServer() {
       return;
     }
 
+    await bookIndex.ensureLoaded();
     const token = createAdminSession();
     res.json({
       token,
@@ -475,7 +218,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post("/api/admin/upload-book", (req, res) => {
+  app.post("/api/admin/upload-book", async (req, res) => {
     if (!isValidAdminToken(req.headers.authorization)) {
       res.status(401).json({ error: "صرف ایڈمن کتاب کی فائل اپ لوڈ کر سکتا ہے۔" });
       return;
@@ -492,7 +235,8 @@ async function startServer() {
     try {
       ensureDataDir();
       fs.writeFileSync(UPLOADED_BOOK_FILE, content, "utf8");
-      bookIndex.reload();
+      writeBaharDataJsFile(content);
+      await bookIndex.reload();
       res.json({
         ok: true,
         bookStatus: bookIndex.getStatus(),

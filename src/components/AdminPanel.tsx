@@ -475,7 +475,9 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
                         >
                           <div className="bg-[#FBF9F5] px-4 py-2.5 border-b border-stone-200 flex items-center justify-between gap-4">
                             <span className="font-bold text-sm text-[#0F5132]">
-                              موضوع {group.topicId}: {group.topicTitle}
+                              {group.topicId === 0
+                                ? "نئے / زیرِ غور سوالات (جواب باقی)"
+                                : `موضوع ${group.topicId}: ${group.topicTitle}`}
                             </span>
                             <span className="text-xs text-[#855E1A] tabular-nums">
                               سوالات: {group.items.length}

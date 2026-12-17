@@ -1,320 +1,263 @@
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import { TOPICS } from "./topics.ts";
+import { pathToFileURL } from "url";
+import type { BaharPassageEntry, BaharTopicEntry } from "./buildBaharData.ts";
+import {
+  cleanQuestionText,
+  expandTokenVariants,
+  isFuzzyTokenMatch,
+  normalizeUrdu,
+  tokenizeUrdu,
+} from "./urduText.ts";
 
-const URDU_STOPWORDS = new Set([
-  "کا",
-  "کے",
-  "کی",
-  "کو",
-  "میں",
-  "سے",
-  "پر",
-  "اور",
-  "یا",
-  "ہے",
-  "ہیں",
-  "تھا",
-  "تھی",
-  "تھے",
-  "ہو",
-  "ہوا",
-  "ہوئی",
-  "ہوئے",
-  "ہوتا",
-  "ہوتی",
-  "ہوتے",
-  "کر",
-  "کرنا",
-  "کرنے",
-  "کیا",
-  "کرتا",
-  "کرتی",
-  "کرتے",
-  "گیا",
-  "گئی",
-  "گئے",
-  "اس",
-  "اُس",
-  "ان",
-  "اُن",
-  "یہ",
-  "وہ",
-  "جو",
-  "جس",
-  "جن",
-  "تو",
-  "بھی",
-  "نہ",
-  "نہیں",
-  "اگر",
-  "مگر",
-  "لیکن",
-  "کہ",
-  "یعنی",
-  "مثلا",
-  "وغیرہ",
-  "سب",
-  "ایک",
-  "دو",
-  "تین",
-  "چار",
-  "پانچ",
-  "مسئلہ",
-  "عقیدہ",
-  "بیان",
-  "احکام",
-  "کیوں",
-  "کیسے",
-  "کب",
-  "کتنے",
-  "کتنی",
-  "کتنا",
-  "کون",
-  "بتائیں",
-  "بارے",
-  "متعلق",
-  "کسے",
-  "کہتے",
-  "کس",
-]);
+export { cleanQuestionText, normalizeUrdu, tokenizeUrdu };
 
-const STEM_EQUIVALENTS: Record<string, string[]> = {
-  فرایض: ["فرض", "فرایض"],
-  فرض: ["فرایض", "فرضیت"],
-  فرضیت: ["فرض", "فرایض"],
-  شرایط: ["شرط", "شرایط"],
-  شرط: ["شرایط"],
-  واجبات: ["واجب", "واجبات"],
-  واجب: ["واجبات"],
-  سنن: ["سنت", "سنن"],
-  سنت: ["سنن"],
-  نوافل: ["نفل", "نوافل"],
-  نفل: ["نوافل"],
-  مکروہات: ["مکروہ", "مکروہات"],
-  مکروہ: ["مکروہات"],
-  مفسدات: ["فاسد", "مفسد"],
-  فاسد: ["مفسدات", "مفسد"],
-  نواقض: ["ٹوٹ", "توڑ", "ناقض"],
-  فضایل: ["فضیلت", "فضایل"],
-  فضیلت: ["فضایل"],
-  احکام: ["حکم", "احکام"],
-  حکم: ["احکام"],
-  اداب: ["ادب", "اداب"],
-  اقسام: ["قسم", "اقسام"],
-  علامات: ["علامت", "نشانی"],
-  حقوق: ["حق", "حقوق"],
-  ملایکہ: ["فرشت", "ملایکہ"],
-  فرشتے: ["ملایکہ", "فرشت"],
-  قربانی: ["اضحیہ", "قربانی"],
-  روزہ: ["صوم", "روزہ"],
-  نماز: ["صلو", "نماز"],
-  جنایات: ["جنایت", "کفار"],
-  نجاستوں: ["نجاست", "ناپاک"],
-  نجاست: ["نجاستوں", "ناپاک"],
-  کفارہ: ["کفار", "فدیہ"],
-  وراثت: ["میراث", "ورثہ", "ترکہ"],
-  میراث: ["وراثت", "ورثہ", "ترکہ"],
-};
-
-export function normalizeUrdu(input: string): string {
-  return input
-    .replace(/[\u0640\u064B-\u065F\u0670\u06D6-\u06ED]/g, "")
-    .replace(/[أإآٱ]/g, "ا")
-    .replace(/[يیىئ]/g, "ی")
-    .replace(/[كک]/g, "ک")
-    .replace(/[ةۀہ]/g, "ہ")
-    .replace(/ؤ/g, "و")
-    .replace(/[0-9۰-۹،۔؟؛:!"'«»()\[\]{}*\-–—_/\\]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function cleanQuestionText(input: string): string {
-  return input
-    .replace(/[؟?!۔.]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function tokenizeUrdu(input: string): string[] {
-  const norm = normalizeUrdu(input);
-  if (!norm) return [];
-  return norm
-    .split(" ")
-    .filter((w) => w.length >= 2 && !URDU_STOPWORDS.has(w));
-}
-
-function expandTokenVariants(tokens: string[]): string[] {
-  const out = new Set<string>();
-  for (const t of tokens) {
-    out.add(t);
-    const alts = STEM_EQUIVALENTS[t];
-    if (alts) {
-      for (const a of alts) out.add(a);
-    }
-  }
-  return Array.from(out);
-}
-
-function prepareBookText(raw: string): string {
-  // Keep Quranic verses, Hadith, and [حوالہ: ...] intact; only clean === صفحہ N === markers
-  return raw
-    .replace(/===\s*صفحہ\s*[\d۰-۹]+\s*===/g, "\n")
-    .replace(/\r\n/g, "\n");
-}
-
-interface IndexedChunk {
-  id: number;
-  text: string;
+interface IndexedChunk extends BaharPassageEntry {
   normText: string;
   headingNorm: string;
   length: number;
   tf: Map<string, number>;
 }
 
-const NORMALIZED_TOPIC_TITLES = TOPICS.map((t) => normalizeUrdu(t.title)).filter(
-  (t) => t.length >= 3
-);
-
-function detectSectionHeading(line: string): string | null {
-  const trimmed = line.trim();
-  if (!trimmed || trimmed.length > 75) return null;
-  const norm = normalizeUrdu(trimmed);
-  if (
-    norm.endsWith("کا بیان") ||
-    norm.endsWith("کی فرضیت") ||
-    norm.endsWith("کی شرایط") ||
-    norm.endsWith("کے فرایض") ||
-    norm.endsWith("کے واجبات") ||
-    norm.endsWith("کے احکام") ||
-    norm.endsWith("کے اداب") ||
-    norm.endsWith("کی اقسام") ||
-    norm.startsWith("عقاید متعلقہ") ||
-    NORMALIZED_TOPIC_TITLES.includes(norm)
-  ) {
-    return norm;
-  }
-  return null;
+export interface LocalAnswerMatch {
+  found: true;
+  questionId: string;
+  questionText: string;
+  normalizedKey: string;
+  topicId: number;
+  topicTitle: string;
+  hissaNumber: number;
+  answerSummary: string;
+  quranVerse: string;
+  hadithRef: string;
+  sourceLine: string;
 }
 
-class BookSearchIndex {
+export interface LocalAnswerNotFound {
+  found: false;
+  message: string;
+  pendingRecord: {
+    questionId: string;
+    questionText: string;
+    normalizedKey: string;
+    topicId: number;
+    topicTitle: string;
+    hissaNumber: number;
+    answerSummary: string;
+    quranVerse: string;
+    hadithRef: string;
+    sourceLine: string;
+  };
+}
+
+export type LocalAnswerResult = LocalAnswerMatch | LocalAnswerNotFound;
+
+export const PENDING_SAVE_MESSAGE =
+  "یہ سوال جمع کر لیا گیا ہے، جلد جواب آ جائے گا";
+
+function formatBookParagraph(text: string): string {
+  return text
+    .replace(/\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([،۔؟!])/g, "$1")
+    .trim();
+}
+
+function splitUrduSentences(text: string): string[] {
+  const cleaned = formatBookParagraph(text);
+  return cleaned
+    .split(/(?<=[۔؟!])\s+|\s*(?=(?:مسئلہ|عقیدہ|فائدہ)\s*[(\[۰-۹0-9:])/g)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 12);
+}
+
+function extractQuranVerse(passages: IndexedChunk[]): string {
+  for (const chunk of passages) {
+    const clean = formatBookParagraph(chunk.text);
+
+    // 1. Explicit Quranic brackets ﴾...﴿ with optional nearby translation
+    const bracketMatch = clean.match(/﴾[^﴿]{4,350}﴿(?:\s*[^۔]{0,220}۔)?/);
+    if (bracketMatch) {
+      return bracketMatch[0].trim();
+    }
+
+    // 2. Explicit Quranic introduction in Urdu prose
+    const sentences = splitUrduSentences(clean);
+    for (const s of sentences) {
+      if (
+        /(?:اللہ\s+(?:عزوجل|تعالیٰ)\s+فرماتا\s+ہے|فرمانِ\s*الٰہی|قرآنِ\s*(?:مجید|عظیم|کریم)\s+میں|ارشادِ\s*باری|سورۂ|سورۃ)/i.test(
+          s
+        )
+      ) {
+        return s.slice(0, 650);
+      }
+    }
+  }
+  return "";
+}
+
+function extractHadithRef(passages: IndexedChunk[]): string {
+  for (const chunk of passages) {
+    const clean = formatBookParagraph(chunk.text);
+    const sentences = splitUrduSentences(clean);
+
+    for (let i = 0; i < sentences.length; i++) {
+      const s = sentences[i];
+      if (
+        /(?:\(\([^)]{4,280}\)\)|حدیث\s+میں|صحیح\s+(?:مسلم|بخاری)|امام\s+(?:بخاری|مسلم|احمد|مالک)|ترمذی|ابو\s*داؤد|نسائی|ابن\s*ماجہ|طبرانی|بزار|بیہقی|رسول\s+اللہ\s+صلی\s+اللہ|حضور\s+(?:اقدس|سیدِ\s*عالم|صلی\s+اللہ)|نبی\s+کریم)/.test(
+          s
+        )
+      ) {
+        if (/^مسئلہ\s*[۰-۹0-9]*\s*:/.test(s) && !/حدیث|رسول|نبی|حضور|بخاری|مسلم/.test(s)) {
+          continue;
+        }
+        const next = sentences[i + 1];
+        const combined =
+          next && s.length < 180 && !s.endsWith("۔") ? `${s} ${next}` : s;
+        return combined.slice(0, 750);
+      }
+    }
+  }
+  return "";
+}
+
+function buildReadableAnswerSummary(
+  passages: IndexedChunk[],
+  searchRoots: string[]
+): string {
+  const allSentences: Array<{ text: string; score: number; order: number }> =
+    [];
+  let order = 0;
+
+  for (let pIdx = 0; pIdx < Math.min(2, passages.length); pIdx++) {
+    const sentences = splitUrduSentences(passages[pIdx].text);
+    for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+      const s = sentences[sIdx];
+      const norm = normalizeUrdu(s);
+      let hits = 0;
+      for (const root of searchRoots) {
+        if (root.length >= 2 && norm.includes(root)) hits++;
+      }
+      if (/^(?:مسئلہ|عقیدہ)/.test(s)) hits += 0.6;
+      if (/(?:چار فرض|تین فرض|پانچ فرض|واجبات|شرائط|فرائض یہ ہیں|درج ذیل)/.test(norm)) {
+        hits += 1.5;
+      }
+      // Slight preference for first passage
+      const score = hits * 3 + (pIdx === 0 ? 1.2 : 0);
+      allSentences.push({ text: s, score, order: order++ });
+    }
+  }
+
+  if (allSentences.length === 0) {
+    return formatBookParagraph(passages[0].text).slice(0, 900);
+  }
+
+  // Pick anchor sentence with highest query match, plus 1-2 surrounding context sentences
+  let bestIdx = 0;
+  for (let i = 1; i < allSentences.length; i++) {
+    if (allSentences[i].score > allSentences[bestIdx].score) {
+      bestIdx = i;
+    }
+  }
+
+  const chosenIndices = new Set<number>();
+  const start = Math.max(0, bestIdx - 1);
+  for (let i = start; i < allSentences.length && chosenIndices.size < 4; i++) {
+    if (i === bestIdx || allSentences[i].score > 0 || chosenIndices.size < 2) {
+      chosenIndices.add(i);
+    }
+  }
+
+  // Ensure enough substance (>= 180 chars if available)
+  let totalChars = 0;
+  const ordered = Array.from(chosenIndices).sort((a, b) => a - b);
+  const picked: string[] = [];
+  for (const idx of ordered) {
+    const txt = allSentences[idx].text;
+    if (totalChars + txt.length > 1050 && picked.length >= 1) break;
+    picked.push(txt);
+    totalChars += txt.length;
+  }
+
+  return picked.join(" ").trim() || formatBookParagraph(passages[0].text).slice(0, 900);
+}
+
+class LocalBookIndex {
+  private topics: BaharTopicEntry[] = [];
   private chunks: IndexedChunk[] = [];
   private invertedIndex = new Map<string, number[]>();
   private docFreq = new Map<string, number>();
+  private vocabTerms: string[] = [];
   private avgDocLen = 1;
   private loaded = false;
-  private activeSourceLabel = "builtin";
+  private loadedMtimeMs = 0;
+  private activeSourceLabel = "local-js";
 
-  private resolveBookPath(): string {
+  private resolveDataJsPath(): string {
+    return path.resolve(process.cwd(), "bahar-e-shariat-data.js");
+  }
+
+  getStatus(): { source: string; chunkCount: number } {
     const uploadedPath = path.resolve(
       process.cwd(),
       "server/data/uploaded_book.txt"
     );
-    if (fs.existsSync(uploadedPath)) {
-      this.activeSourceLabel = "uploaded";
-      return uploadedPath;
-    }
-    this.activeSourceLabel = "builtin";
-    return path.resolve(
-      process.cwd(),
-      "public/assets/aistudio/20jildall__1__706105e6.txt"
-    );
-  }
-
-  getStatus(): { source: string; chunkCount: number } {
-    this.ensureLoaded();
+    this.activeSourceLabel = fs.existsSync(uploadedPath)
+      ? "uploaded"
+      : "builtin";
     return {
       source: this.activeSourceLabel,
       chunkCount: this.chunks.length,
     };
   }
 
-  reload(): void {
+  async reload(): Promise<void> {
     this.loaded = false;
+    this.topics = [];
     this.chunks = [];
     this.invertedIndex.clear();
     this.docFreq.clear();
+    this.vocabTerms = [];
     this.avgDocLen = 1;
-    this.ensureLoaded();
+    await this.ensureLoaded();
   }
 
-  ensureLoaded(): void {
-    if (this.loaded) return;
-    const filePath = this.resolveBookPath();
-
-    if (!fs.existsSync(filePath)) {
-      throw new Error("Book source file not found.");
+  async ensureLoaded(): Promise<void> {
+    const dataPath = this.resolveDataJsPath();
+    if (!fs.existsSync(dataPath)) {
+      throw new Error("Local file bahar-e-shariat-data.js not found.");
     }
 
-    const raw = fs.readFileSync(filePath, "utf8");
-    const cleaned = prepareBookText(raw);
-
-    const lines = cleaned.split("\n");
-    let buffer = "";
-    let currentHeading = "";
-    const rawChunks: Array<{ text: string; headingNorm: string }> = [];
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-
-      const maybeHeading = detectSectionHeading(trimmed);
-      if (maybeHeading) {
-        if (buffer.trim().length >= 250) {
-          rawChunks.push({ text: buffer, headingNorm: currentHeading });
-          buffer = "";
-        }
-        currentHeading = maybeHeading;
-      }
-
-      if (buffer.length + trimmed.length + 1 > 1100 && buffer.length >= 350) {
-        rawChunks.push({ text: buffer, headingNorm: currentHeading });
-        const lastPeriod = buffer.lastIndexOf("۔");
-        const tail =
-          lastPeriod > buffer.length - 180 && lastPeriod > 0
-            ? buffer.slice(lastPeriod + 1).trim()
-            : "";
-        buffer = tail ? `${tail}\n${trimmed}` : trimmed;
-      } else {
-        buffer = buffer ? `${buffer}\n${trimmed}` : trimmed;
-      }
-    }
-    if (buffer.trim()) {
-      rawChunks.push({ text: buffer, headingNorm: currentHeading });
+    const stat = fs.statSync(dataPath);
+    if (this.loaded && this.loadedMtimeMs === stat.mtimeMs) {
+      return;
     }
 
-    const finalChunks: Array<{ text: string; headingNorm: string }> = [];
-    for (const item of rawChunks) {
-      if (item.text.length <= 1650) {
-        finalChunks.push(item);
-        continue;
-      }
-      const sentences = item.text.split("۔");
-      let sub = "";
-      for (const s of sentences) {
-        const piece = s.trim();
-        if (!piece) continue;
-        if (sub.length + piece.length > 1100 && sub.length >= 300) {
-          finalChunks.push({
-            text: sub + "۔",
-            headingNorm: item.headingNorm,
-          });
-          sub = piece;
-        } else {
-          sub = sub ? `${sub}۔ ${piece}` : piece;
-        }
-      }
-      if (sub.trim()) {
-        finalChunks.push({ text: sub, headingNorm: item.headingNorm });
-      }
-    }
+    const moduleUrl = `${pathToFileURL(dataPath).href}?t=${stat.mtimeMs}`;
+    const mod = (await import(moduleUrl)) as {
+      BAHAR_E_SHARIAT_TOPICS?: BaharTopicEntry[];
+      BAHAR_E_SHARIAT_PASSAGES?: BaharPassageEntry[];
+    };
+
+    const topics = Array.isArray(mod.BAHAR_E_SHARIAT_TOPICS)
+      ? mod.BAHAR_E_SHARIAT_TOPICS
+      : [];
+    const passages = Array.isArray(mod.BAHAR_E_SHARIAT_PASSAGES)
+      ? mod.BAHAR_E_SHARIAT_PASSAGES
+      : [];
+
+    this.topics = topics;
+    this.chunks = [];
+    this.invertedIndex.clear();
+    this.docFreq.clear();
 
     let totalLen = 0;
-    for (let i = 0; i < finalChunks.length; i++) {
-      const { text, headingNorm } = finalChunks[i];
-      const normText = normalizeUrdu(text);
-      const tokens = tokenizeUrdu(text);
+    for (let i = 0; i < passages.length; i++) {
+      const p = passages[i];
+      const normText = normalizeUrdu(p.text);
+      const headingNorm = normalizeUrdu(p.heading || "");
+      const tokens = tokenizeUrdu(p.text);
       const tf = new Map<string, number>();
 
       for (const token of tokens) {
@@ -333,8 +276,7 @@ class BookSearchIndex {
 
       totalLen += tokens.length;
       this.chunks.push({
-        id: i,
-        text,
+        ...p,
         normText,
         headingNorm,
         length: tokens.length || 1,
@@ -342,25 +284,119 @@ class BookSearchIndex {
       });
     }
 
+    this.vocabTerms = Array.from(this.docFreq.keys());
     this.avgDocLen = totalLen / Math.max(1, this.chunks.length);
+    this.loadedMtimeMs = stat.mtimeMs;
     this.loaded = true;
   }
 
-  search(
-    queryTerms: string[],
-    topicTitle?: string,
-    topK = 10
-  ): string[] {
-    this.ensureLoaded();
+  getTopics(): Array<{ id: number; title: string; hissa: number }> {
+    return this.topics.map((t) => ({
+      id: t.id,
+      title: t.title,
+      hissa: t.hissa,
+    }));
+  }
 
-    const topicTokens = topicTitle ? tokenizeUrdu(topicTitle) : [];
-    const baseTerms = Array.from(
-      new Set([...queryTerms, ...topicTokens].filter(Boolean))
-    );
-    if (baseTerms.length === 0) return [];
-    const expandedTerms = expandTokenVariants(baseTerms);
-    const topicNorm = topicTitle ? normalizeUrdu(topicTitle) : "";
+  private rankTopicsForQuestion(
+    baseTokens: string[],
+    expandedTokens: string[]
+  ): Array<{ topic: BaharTopicEntry; score: number }> {
+    const scored: Array<{ topic: BaharTopicEntry; score: number }> = [];
 
+    for (const topic of this.topics) {
+      let score = 0;
+      const matched = new Set<string>();
+
+      for (const qt of baseTokens) {
+        for (const kw of topic.keywords) {
+          if (qt === kw) {
+            score += 4.5;
+            matched.add(qt);
+            break;
+          }
+          if (isFuzzyTokenMatch(qt, kw)) {
+            score += 2.5;
+            matched.add(qt);
+            break;
+          }
+        }
+      }
+
+      for (const et of expandedTokens) {
+        if (matched.has(et)) continue;
+        if (topic.keywords.includes(et)) {
+          score += 2.0;
+        }
+      }
+
+      if (score > 0) {
+        scored.push({ topic, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }
+
+  async answerQuestion(rawQuestion: string): Promise<LocalAnswerResult> {
+    await this.ensureLoaded();
+
+    const cleanedQuestion = cleanQuestionText(rawQuestion);
+    const normalizedKey = normalizeUrdu(cleanedQuestion) || cleanedQuestion;
+    const questionId = crypto
+      .createHash("sha256")
+      .update(normalizedKey)
+      .digest("hex")
+      .slice(0, 32);
+
+    const makeNotFound = (): LocalAnswerNotFound => ({
+      found: false,
+      message: PENDING_SAVE_MESSAGE,
+      pendingRecord: {
+        questionId,
+        questionText: cleanedQuestion,
+        normalizedKey,
+        topicId: 0,
+        topicTitle: "نیا / زیرِ غور سوال",
+        hissaNumber: 1,
+        answerSummary: PENDING_SAVE_MESSAGE,
+        quranVerse: "",
+        hadithRef: "",
+        sourceLine: "زیرِ غور سوال",
+      },
+    });
+
+    const baseTokens = tokenizeUrdu(cleanedQuestion);
+    if (baseTokens.length === 0) {
+      return makeNotFound();
+    }
+
+    // 1. Expand with stem equivalents + conservative fuzzy matches for minor Urdu typos
+    const expandedSet = new Set(expandTokenVariants(baseTokens));
+    for (const token of baseTokens) {
+      if (!this.invertedIndex.has(token) && token.length >= 4) {
+        let added = 0;
+        for (const vocab of this.vocabTerms) {
+          if (Math.abs(vocab.length - token.length) <= 1 && isFuzzyTokenMatch(token, vocab)) {
+            expandedSet.add(vocab);
+            added++;
+            if (added >= 3) break;
+          }
+        }
+      }
+    }
+    const expandedTerms = Array.from(expandedSet);
+
+    // 2. Match against 304 topics
+    const rankedTopics = this.rankTopicsForQuestion(baseTokens, expandedTerms);
+    const topTopic = rankedTopics[0];
+    const topTopicScoreMap = new Map<number, number>();
+    for (const item of rankedTopics.slice(0, 8)) {
+      topTopicScoreMap.set(item.topic.id, item.score);
+    }
+
+    // 3. Score passages in bahar-e-shariat-data.js using BM25 + substring + topic + heading boosts
     const N = this.chunks.length;
     const k1 = 1.4;
     const b = 0.75;
@@ -372,8 +408,8 @@ class BookSearchIndex {
 
       const df = this.docFreq.get(term) ?? 1;
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
-      const isBase = baseTerms.includes(term);
-      const weight = isBase ? 1.0 : 0.7;
+      const isBase = baseTokens.includes(term);
+      const weight = isBase ? 1.2 : 0.75;
 
       for (const docId of postings) {
         const chunk = this.chunks[docId];
@@ -385,47 +421,149 @@ class BookSearchIndex {
       }
     }
 
-    const coreSearchRoots = expandedTerms.filter((t) => t.length >= 3);
-    const finalScores: Array<{ id: number; score: number }> = [];
+    const coreRoots = expandedTerms.filter((t) => t.length >= 3);
+    const baseRoots = baseTokens.filter((t) => t.length >= 3);
+    const primaryTopicTokens = topTopic ? tokenizeUrdu(topTopic.topic.title) : [];
+
+    const scoredPassages: Array<{
+      chunk: IndexedChunk;
+      score: number;
+      matchedRoots: number;
+      matchedBaseCount: number;
+    }> = [];
 
     for (let i = 0; i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
       let score = bm25Scores.get(i) ?? 0;
       let matchedRoots = 0;
+      let matchedBaseCount = 0;
       let headingMatches = 0;
 
-      for (const root of coreSearchRoots) {
+      for (const root of coreRoots) {
         if (chunk.normText.includes(root)) {
           matchedRoots++;
-          if (score === 0) score += 1.5;
+          if (score === 0) score += 1.6;
         }
         if (chunk.headingNorm && chunk.headingNorm.includes(root)) {
           headingMatches++;
         }
       }
 
-      if (
-        topicNorm &&
-        chunk.headingNorm &&
-        (chunk.headingNorm.includes(topicNorm) ||
-          topicNorm.includes(chunk.headingNorm))
-      ) {
-        headingMatches += 3;
+      for (const bt of baseRoots) {
+        const variants = expandTokenVariants([bt]);
+        if (variants.some((v) => chunk.normText.includes(v))) {
+          matchedBaseCount++;
+        }
       }
 
-      if (score === 0 && matchedRoots === 0 && headingMatches === 0) continue;
+      const topicAffinity = topTopicScoreMap.get(chunk.topicId) ?? 0;
+      const isPrimaryTopic = Boolean(topTopic && chunk.topicId === topTopic.topic.id);
+      const mentionsPrimaryTopicWord =
+        primaryTopicTokens.length > 0 &&
+        primaryTopicTokens.some((pt) => pt.length >= 3 && chunk.normText.includes(pt));
 
-      const coverageBoost = 1 + matchedRoots * 0.85;
-      const headingBoost = headingMatches * 6.5;
-      finalScores.push({
-        id: i,
-        score: score * coverageBoost + headingBoost,
-      });
+      if (score === 0 && matchedRoots === 0 && topicAffinity === 0) continue;
+
+      const coverageBoost = 1 + matchedRoots * 1.1 + matchedBaseCount * 1.4;
+      const headingBoost = headingMatches * 6.0;
+      const topicBoost = isPrimaryTopic
+        ? matchedRoots > 0
+          ? topicAffinity * 4.5 + (mentionsPrimaryTopicWord ? 14.0 : 0)
+          : topicAffinity * 0.8
+        : matchedRoots > 0
+        ? topicAffinity * 1.3 + (mentionsPrimaryTopicWord ? 4.0 : 0)
+        : topicAffinity * 0.2;
+
+      const totalScore =
+        score * coverageBoost +
+        headingBoost +
+        topicBoost +
+        (() => {
+          let bonus = 0;
+          if (chunk.normText.includes("اس کتاب میں درج ذیل موضوعات")) {
+            bonus -= 40;
+          }
+          if (
+            matchedBaseCount === baseRoots.length &&
+            baseRoots.length >= 2
+          ) {
+            bonus += 18;
+            // Proximity bonus: core base roots appearing close together (e.g. "وضو میں چار فرض" / "غسل میں تین فرض")
+            const firstToken = expandTokenVariants([baseRoots[0]]).find((v) =>
+              chunk.normText.includes(v)
+            );
+            const secondToken = expandTokenVariants([baseRoots[1]]).find((v) =>
+              chunk.normText.includes(v)
+            );
+            if (firstToken && secondToken) {
+              const idx1 = chunk.normText.indexOf(firstToken);
+              const idx2 = chunk.normText.indexOf(secondToken);
+              if (idx1 !== -1 && idx2 !== -1 && Math.abs(idx1 - idx2) <= 90) {
+                bonus += 24;
+              }
+            }
+          }
+          if (
+            /(?:تین فرض|چار فرض|پانچ فرض|چھ فرض|سات فرض|فرایض یہ ہیں)/.test(
+              chunk.normText
+            ) &&
+            baseRoots.some((r) => /فرض|فرایض/.test(r))
+          ) {
+            bonus += 22;
+          }
+          return bonus;
+        })();
+      scoredPassages.push({ chunk, score: totalScore, matchedRoots, matchedBaseCount });
     }
 
-    finalScores.sort((a, b) => b.score - a.score);
-    return finalScores.slice(0, topK).map((entry) => this.chunks[entry.id].text);
+    scoredPassages.sort((a, b) => b.score - a.score);
+
+    const best = scoredPassages[0];
+    const hasTopicMatch = Boolean(topTopic && topTopic.score >= 3.0);
+    const minScoreThreshold = hasTopicMatch ? 8.0 : 16.0;
+    const requiredBaseMatches = baseRoots.length >= 2 && !hasTopicMatch ? 2 : 1;
+
+    if (
+      !best ||
+      best.score < minScoreThreshold ||
+      best.matchedRoots < 1 ||
+      best.matchedBaseCount < requiredBaseMatches
+    ) {
+      return makeNotFound();
+    }
+
+    const topChunks = scoredPassages.slice(0, 3).map((s) => s.chunk);
+    const resolvedTopicId =
+      rankedTopics[0] && rankedTopics[0].score >= 4.0
+        ? rankedTopics[0].topic.id
+        : best.chunk.topicId;
+
+    const resolvedTopic =
+      this.topics.find((t) => t.id === resolvedTopicId) ??
+      this.topics.find((t) => t.id === best.chunk.topicId) ??
+      this.topics[0];
+
+    const answerSummary = buildReadableAnswerSummary(topChunks, coreRoots);
+    const quranVerse = extractQuranVerse(topChunks);
+    const hadithRef = extractHadithRef(topChunks);
+    const hissaNumber = resolvedTopic?.hissa ?? best.chunk.hissa ?? 1;
+    const topicId = resolvedTopic?.id ?? best.chunk.topicId ?? 1;
+    const topicTitle = resolvedTopic?.title ?? best.chunk.heading ?? "عمومی مسئلہ";
+
+    return {
+      found: true,
+      questionId,
+      questionText: cleanedQuestion,
+      normalizedKey,
+      topicId,
+      topicTitle,
+      hissaNumber,
+      answerSummary,
+      quranVerse,
+      hadithRef,
+      sourceLine: `ماخذ: موضوع نمبر ${topicId} (${topicTitle}) اور حصہ نمبر ${hissaNumber}`,
+    };
   }
 }
 
-export const bookIndex = new BookSearchIndex();
+export const bookIndex = new LocalBookIndex();

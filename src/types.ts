@@ -19,7 +19,7 @@ export interface AnswerPayload {
 
 export type AskApiResult =
   | ({ found: true } & AnswerPayload)
-  | { found: false; message: string };
+  | { found: false; message: string; pendingRecord?: AnswerPayload };
 
 export interface QuestionRecord extends AnswerPayload {
   id: string;
