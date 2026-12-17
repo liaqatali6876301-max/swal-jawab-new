@@ -2,7 +2,11 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { pathToFileURL } from "url";
-import type { BaharPassageEntry, BaharTopicEntry } from "./buildBaharData.ts";
+import {
+  buildBaharDataFromText,
+  type BaharPassageEntry,
+  type BaharTopicEntry,
+} from "./buildBaharData.ts";
 import {
   cleanQuestionText,
   expandTokenVariants,
@@ -13,7 +17,29 @@ import {
 
 export { cleanQuestionText, normalizeUrdu, tokenizeUrdu };
 
+export const MAX_PDF_FOLDERS = 5;
+
+export interface FolderSlotMeta {
+  slot: number;
+  label: string;
+  fileName: string | null;
+  fileType: "pdf" | "txt" | "builtin" | null;
+  passageCount: number;
+  isDefault: boolean;
+  uploadedAt: string | null;
+}
+
+interface StoredFolderPayload {
+  slot: number;
+  fileName: string;
+  fileType: "pdf" | "txt";
+  uploadedAt: string;
+  passages: BaharPassageEntry[];
+}
+
 interface IndexedChunk extends BaharPassageEntry {
+  folderSlot: number;
+  folderFileName: string;
   normText: string;
   headingNorm: string;
   length: number;
@@ -28,6 +54,7 @@ export interface LocalAnswerMatch {
   topicId: number;
   topicTitle: string;
   hissaNumber: number;
+  folderSlot: number;
   answerSummary: string;
   quranVerse: string;
   hadithRef: string;
@@ -76,13 +103,11 @@ function extractQuranVerse(passages: IndexedChunk[]): string {
   for (const chunk of passages) {
     const clean = formatBookParagraph(chunk.text);
 
-    // 1. Explicit Quranic brackets ﴾...﴿ with optional nearby translation
     const bracketMatch = clean.match(/﴾[^﴿]{4,350}﴿(?:\s*[^۔]{0,220}۔)?/);
     if (bracketMatch) {
       return bracketMatch[0].trim();
     }
 
-    // 2. Explicit Quranic introduction in Urdu prose
     const sentences = splitUrduSentences(clean);
     for (const s of sentences) {
       if (
@@ -109,7 +134,10 @@ function extractHadithRef(passages: IndexedChunk[]): string {
           s
         )
       ) {
-        if (/^مسئلہ\s*[۰-۹0-9]*\s*:/.test(s) && !/حدیث|رسول|نبی|حضور|بخاری|مسلم/.test(s)) {
+        if (
+          /^مسئلہ\s*[۰-۹0-9]*\s*:/.test(s) &&
+          !/حدیث|رسول|نبی|حضور|بخاری|مسلم/.test(s)
+        ) {
           continue;
         }
         const next = sentences[i + 1];
@@ -140,10 +168,13 @@ function buildReadableAnswerSummary(
         if (root.length >= 2 && norm.includes(root)) hits++;
       }
       if (/^(?:مسئلہ|عقیدہ)/.test(s)) hits += 0.6;
-      if (/(?:چار فرض|تین فرض|پانچ فرض|واجبات|شرائط|فرائض یہ ہیں|درج ذیل)/.test(norm)) {
-        hits += 1.5;
+      if (
+        /(?:چار فرض|تین فرض|پانچ فرض|چھ فرض|سات فرض|سات چیزیں فرض|فرایض نماز|واجبات|شرایط|فرایض یہ ہیں|درج ذیل)/.test(
+          norm
+        )
+      ) {
+        hits += 2.2;
       }
-      // Slight preference for first passage
       const score = hits * 3 + (pIdx === 0 ? 1.2 : 0);
       allSentences.push({ text: s, score, order: order++ });
     }
@@ -153,7 +184,6 @@ function buildReadableAnswerSummary(
     return formatBookParagraph(passages[0].text).slice(0, 900);
   }
 
-  // Pick anchor sentence with highest query match, plus 1-2 surrounding context sentences
   let bestIdx = 0;
   for (let i = 1; i < allSentences.length; i++) {
     if (allSentences[i].score > allSentences[bestIdx].score) {
@@ -162,14 +192,16 @@ function buildReadableAnswerSummary(
   }
 
   const chosenIndices = new Set<number>();
-  const start = Math.max(0, bestIdx - 1);
+  const start =
+    bestIdx > 0 && allSentences[bestIdx - 1].score > 1.5
+      ? bestIdx - 1
+      : bestIdx;
   for (let i = start; i < allSentences.length && chosenIndices.size < 4; i++) {
     if (i === bestIdx || allSentences[i].score > 0 || chosenIndices.size < 2) {
       chosenIndices.add(i);
     }
   }
 
-  // Ensure enough substance (>= 180 chars if available)
   let totalChars = 0;
   const ordered = Array.from(chosenIndices).sort((a, b) => a - b);
   const picked: string[] = [];
@@ -180,42 +212,116 @@ function buildReadableAnswerSummary(
     totalChars += txt.length;
   }
 
-  return picked.join(" ").trim() || formatBookParagraph(passages[0].text).slice(0, 900);
+  return (
+    picked.join(" ").trim() ||
+    formatBookParagraph(passages[0].text).slice(0, 900)
+  );
 }
 
 class LocalBookIndex {
   private topics: BaharTopicEntry[] = [];
   private chunks: IndexedChunk[] = [];
+  private foldersMeta: FolderSlotMeta[] = [];
   private invertedIndex = new Map<string, number[]>();
   private docFreq = new Map<string, number>();
   private vocabTerms: string[] = [];
   private avgDocLen = 1;
   private loaded = false;
-  private loadedMtimeMs = 0;
-  private activeSourceLabel = "local-js";
 
   private resolveDataJsPath(): string {
     return path.resolve(process.cwd(), "bahar-e-shariat-data.js");
   }
 
-  getStatus(): { source: string; chunkCount: number } {
-    const uploadedPath = path.resolve(
-      process.cwd(),
-      "server/data/uploaded_book.txt"
-    );
-    this.activeSourceLabel = fs.existsSync(uploadedPath)
-      ? "uploaded"
-      : "builtin";
+  private resolveFoldersDir(): string {
+    return path.resolve(process.cwd(), "server/data/folders");
+  }
+
+  private resolveSlotPath(slot: number): string {
+    return path.resolve(this.resolveFoldersDir(), `slot_${slot}.json`);
+  }
+
+  getFolders(): FolderSlotMeta[] {
+    return this.foldersMeta;
+  }
+
+  getStatus(): { source: string; chunkCount: number; activeFolders: number } {
+    const customCount = this.foldersMeta.filter(
+      (f) => f.fileName && !f.isDefault
+    ).length;
+    const activeFolders = this.foldersMeta.filter(
+      (f) => f.passageCount > 0
+    ).length;
     return {
-      source: this.activeSourceLabel,
+      source: customCount > 0 ? "uploaded" : "builtin",
       chunkCount: this.chunks.length,
+      activeFolders,
     };
+  }
+
+  async saveFolderFromText(
+    slot: number,
+    fileName: string,
+    fileType: "pdf" | "txt",
+    rawText: string
+  ): Promise<FolderSlotMeta> {
+    if (slot < 1 || slot > MAX_PDF_FOLDERS) {
+      throw new Error("فولڈر نمبر 1 سے 5 کے درمیان ہونا چاہیے۔");
+    }
+
+    const { passages } = buildBaharDataFromText(rawText);
+    if (passages.length === 0) {
+      throw new Error("فائل میں پڑھنے کے قابل متن موجود نہیں ہے۔");
+    }
+
+    const foldersDir = this.resolveFoldersDir();
+    if (!fs.existsSync(foldersDir)) {
+      fs.mkdirSync(foldersDir, { recursive: true });
+    }
+
+    const payload: StoredFolderPayload = {
+      slot,
+      fileName,
+      fileType,
+      uploadedAt: new Date().toISOString(),
+      passages,
+    };
+
+    fs.writeFileSync(
+      this.resolveSlotPath(slot),
+      JSON.stringify(payload),
+      "utf8"
+    );
+
+    await this.reload();
+    return (
+      this.foldersMeta.find((f) => f.slot === slot) ?? {
+        slot,
+        label: `فولڈر ${slot}`,
+        fileName,
+        fileType,
+        passageCount: passages.length,
+        isDefault: false,
+        uploadedAt: payload.uploadedAt,
+      }
+    );
+  }
+
+  async clearFolderSlot(slot: number): Promise<void> {
+    if (slot < 1 || slot > MAX_PDF_FOLDERS) {
+      throw new Error("غلط فولڈر نمبر۔");
+    }
+    const slotFile = this.resolveSlotPath(slot);
+    if (fs.existsSync(slotFile)) {
+      fs.unlinkSync(slotFile);
+    }
+    await this.reload();
   }
 
   async reload(): Promise<void> {
     this.loaded = false;
     this.topics = [];
     this.chunks = [];
+    this.foldersMeta = [];
     this.invertedIndex.clear();
     this.docFreq.clear();
     this.vocabTerms = [];
@@ -224,69 +330,128 @@ class LocalBookIndex {
   }
 
   async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+
     const dataPath = this.resolveDataJsPath();
-    if (!fs.existsSync(dataPath)) {
-      throw new Error("Local file bahar-e-shariat-data.js not found.");
+    let defaultTopics: BaharTopicEntry[] = [];
+    let defaultPassages: BaharPassageEntry[] = [];
+
+    if (fs.existsSync(dataPath)) {
+      const stat = fs.statSync(dataPath);
+      const moduleUrl = `${pathToFileURL(dataPath).href}?t=${stat.mtimeMs}`;
+      const mod = (await import(moduleUrl)) as {
+        BAHAR_E_SHARIAT_TOPICS?: BaharTopicEntry[];
+        BAHAR_E_SHARIAT_PASSAGES?: BaharPassageEntry[];
+      };
+      defaultTopics = Array.isArray(mod.BAHAR_E_SHARIAT_TOPICS)
+        ? mod.BAHAR_E_SHARIAT_TOPICS
+        : [];
+      defaultPassages = Array.isArray(mod.BAHAR_E_SHARIAT_PASSAGES)
+        ? mod.BAHAR_E_SHARIAT_PASSAGES
+        : [];
     }
 
-    const stat = fs.statSync(dataPath);
-    if (this.loaded && this.loadedMtimeMs === stat.mtimeMs) {
-      return;
-    }
-
-    const moduleUrl = `${pathToFileURL(dataPath).href}?t=${stat.mtimeMs}`;
-    const mod = (await import(moduleUrl)) as {
-      BAHAR_E_SHARIAT_TOPICS?: BaharTopicEntry[];
-      BAHAR_E_SHARIAT_PASSAGES?: BaharPassageEntry[];
-    };
-
-    const topics = Array.isArray(mod.BAHAR_E_SHARIAT_TOPICS)
-      ? mod.BAHAR_E_SHARIAT_TOPICS
-      : [];
-    const passages = Array.isArray(mod.BAHAR_E_SHARIAT_PASSAGES)
-      ? mod.BAHAR_E_SHARIAT_PASSAGES
-      : [];
-
-    this.topics = topics;
+    this.topics = defaultTopics;
     this.chunks = [];
+    this.foldersMeta = [];
     this.invertedIndex.clear();
     this.docFreq.clear();
 
     let totalLen = 0;
-    for (let i = 0; i < passages.length; i++) {
-      const p = passages[i];
-      const normText = normalizeUrdu(p.text);
-      const headingNorm = normalizeUrdu(p.heading || "");
-      const tokens = tokenizeUrdu(p.text);
-      const tf = new Map<string, number>();
 
-      for (const token of tokens) {
-        tf.set(token, (tf.get(token) ?? 0) + 1);
-      }
+    const appendPassages = (
+      passages: BaharPassageEntry[],
+      folderSlot: number,
+      folderFileName: string
+    ) => {
+      for (const p of passages) {
+        const docIdx = this.chunks.length;
+        const normText = normalizeUrdu(p.text);
+        const headingNorm = normalizeUrdu(p.heading || "");
+        const tokens = tokenizeUrdu(p.text);
+        const tf = new Map<string, number>();
 
-      for (const term of tf.keys()) {
-        const posting = this.invertedIndex.get(term);
-        if (posting) {
-          posting.push(i);
-        } else {
-          this.invertedIndex.set(term, [i]);
+        for (const token of tokens) {
+          tf.set(token, (tf.get(token) ?? 0) + 1);
         }
-        this.docFreq.set(term, (this.docFreq.get(term) ?? 0) + 1);
+
+        for (const term of tf.keys()) {
+          const posting = this.invertedIndex.get(term);
+          if (posting) {
+            posting.push(docIdx);
+          } else {
+            this.invertedIndex.set(term, [docIdx]);
+          }
+          this.docFreq.set(term, (this.docFreq.get(term) ?? 0) + 1);
+        }
+
+        totalLen += tokens.length;
+        this.chunks.push({
+          ...p,
+          id: docIdx,
+          folderSlot,
+          folderFileName,
+          normText,
+          headingNorm,
+          length: tokens.length || 1,
+          tf,
+        });
+      }
+    };
+
+    for (let slot = 1; slot <= MAX_PDF_FOLDERS; slot++) {
+      const slotFile = this.resolveSlotPath(slot);
+      if (fs.existsSync(slotFile)) {
+        try {
+          const stored = JSON.parse(
+            fs.readFileSync(slotFile, "utf8")
+          ) as StoredFolderPayload;
+          const passages = Array.isArray(stored.passages)
+            ? stored.passages
+            : [];
+          appendPassages(passages, slot, stored.fileName);
+          this.foldersMeta.push({
+            slot,
+            label: `فولڈر ${slot}`,
+            fileName: stored.fileName,
+            fileType: stored.fileType,
+            passageCount: passages.length,
+            isDefault: false,
+            uploadedAt: stored.uploadedAt,
+          });
+          continue;
+        } catch (err) {
+          console.error(`Failed to parse folder slot ${slot}:`, err);
+        }
       }
 
-      totalLen += tokens.length;
-      this.chunks.push({
-        ...p,
-        normText,
-        headingNorm,
-        length: tokens.length || 1,
-        tf,
-      });
+      if (slot === 1 && defaultPassages.length > 0) {
+        const defaultName = "مرکزی کتاب (ڈیفالٹ)";
+        appendPassages(defaultPassages, 1, defaultName);
+        this.foldersMeta.push({
+          slot: 1,
+          label: "فولڈر 1",
+          fileName: defaultName,
+          fileType: "builtin",
+          passageCount: defaultPassages.length,
+          isDefault: true,
+          uploadedAt: null,
+        });
+      } else {
+        this.foldersMeta.push({
+          slot,
+          label: `فولڈر ${slot}`,
+          fileName: null,
+          fileType: null,
+          passageCount: 0,
+          isDefault: false,
+          uploadedAt: null,
+        });
+      }
     }
 
     this.vocabTerms = Array.from(this.docFreq.keys());
     this.avgDocLen = totalLen / Math.max(1, this.chunks.length);
-    this.loadedMtimeMs = stat.mtimeMs;
     this.loaded = true;
   }
 
@@ -368,17 +533,20 @@ class LocalBookIndex {
     });
 
     const baseTokens = tokenizeUrdu(cleanedQuestion);
-    if (baseTokens.length === 0) {
+    if (baseTokens.length === 0 || this.chunks.length === 0) {
       return makeNotFound();
     }
 
-    // 1. Expand with stem equivalents + conservative fuzzy matches for minor Urdu typos
+    // 1. Expand with stem equivalents + conservative fuzzy matches
     const expandedSet = new Set(expandTokenVariants(baseTokens));
     for (const token of baseTokens) {
       if (!this.invertedIndex.has(token) && token.length >= 4) {
         let added = 0;
         for (const vocab of this.vocabTerms) {
-          if (Math.abs(vocab.length - token.length) <= 1 && isFuzzyTokenMatch(token, vocab)) {
+          if (
+            Math.abs(vocab.length - token.length) <= 1 &&
+            isFuzzyTokenMatch(token, vocab)
+          ) {
             expandedSet.add(vocab);
             added++;
             if (added >= 3) break;
@@ -396,7 +564,7 @@ class LocalBookIndex {
       topTopicScoreMap.set(item.topic.id, item.score);
     }
 
-    // 3. Score passages in bahar-e-shariat-data.js using BM25 + substring + topic + heading boosts
+    // 3. Score passages across all active PDF/Book folders (1..5)
     const N = this.chunks.length;
     const k1 = 1.4;
     const b = 0.75;
@@ -423,7 +591,9 @@ class LocalBookIndex {
 
     const coreRoots = expandedTerms.filter((t) => t.length >= 3);
     const baseRoots = baseTokens.filter((t) => t.length >= 3);
-    const primaryTopicTokens = topTopic ? tokenizeUrdu(topTopic.topic.title) : [];
+    const primaryTopicTokens = topTopic
+      ? tokenizeUrdu(topTopic.topic.title)
+      : [];
 
     const scoredPassages: Array<{
       chunk: IndexedChunk;
@@ -457,10 +627,14 @@ class LocalBookIndex {
       }
 
       const topicAffinity = topTopicScoreMap.get(chunk.topicId) ?? 0;
-      const isPrimaryTopic = Boolean(topTopic && chunk.topicId === topTopic.topic.id);
+      const isPrimaryTopic = Boolean(
+        topTopic && chunk.topicId === topTopic.topic.id
+      );
       const mentionsPrimaryTopicWord =
         primaryTopicTokens.length > 0 &&
-        primaryTopicTokens.some((pt) => pt.length >= 3 && chunk.normText.includes(pt));
+        primaryTopicTokens.some(
+          (pt) => pt.length >= 3 && chunk.normText.includes(pt)
+        );
 
       if (score === 0 && matchedRoots === 0 && topicAffinity === 0) continue;
 
@@ -474,46 +648,42 @@ class LocalBookIndex {
         ? topicAffinity * 1.3 + (mentionsPrimaryTopicWord ? 4.0 : 0)
         : topicAffinity * 0.2;
 
-      const totalScore =
-        score * coverageBoost +
-        headingBoost +
-        topicBoost +
-        (() => {
-          let bonus = 0;
-          if (chunk.normText.includes("اس کتاب میں درج ذیل موضوعات")) {
-            bonus -= 40;
+      let bonus = 0;
+      if (chunk.normText.includes("اس کتاب میں درج ذیل موضوعات")) {
+        bonus -= 40;
+      }
+      if (matchedBaseCount === baseRoots.length && baseRoots.length >= 2) {
+        bonus += 18;
+        const firstToken = expandTokenVariants([baseRoots[0]]).find((v) =>
+          chunk.normText.includes(v)
+        );
+        const secondToken = expandTokenVariants([baseRoots[1]]).find((v) =>
+          chunk.normText.includes(v)
+        );
+        if (firstToken && secondToken) {
+          const idx1 = chunk.normText.indexOf(firstToken);
+          const idx2 = chunk.normText.indexOf(secondToken);
+          if (idx1 !== -1 && idx2 !== -1 && Math.abs(idx1 - idx2) <= 90) {
+            bonus += 24;
           }
-          if (
-            matchedBaseCount === baseRoots.length &&
-            baseRoots.length >= 2
-          ) {
-            bonus += 18;
-            // Proximity bonus: core base roots appearing close together (e.g. "وضو میں چار فرض" / "غسل میں تین فرض")
-            const firstToken = expandTokenVariants([baseRoots[0]]).find((v) =>
-              chunk.normText.includes(v)
-            );
-            const secondToken = expandTokenVariants([baseRoots[1]]).find((v) =>
-              chunk.normText.includes(v)
-            );
-            if (firstToken && secondToken) {
-              const idx1 = chunk.normText.indexOf(firstToken);
-              const idx2 = chunk.normText.indexOf(secondToken);
-              if (idx1 !== -1 && idx2 !== -1 && Math.abs(idx1 - idx2) <= 90) {
-                bonus += 24;
-              }
-            }
-          }
-          if (
-            /(?:تین فرض|چار فرض|پانچ فرض|چھ فرض|سات فرض|فرایض یہ ہیں)/.test(
-              chunk.normText
-            ) &&
-            baseRoots.some((r) => /فرض|فرایض/.test(r))
-          ) {
-            bonus += 22;
-          }
-          return bonus;
-        })();
-      scoredPassages.push({ chunk, score: totalScore, matchedRoots, matchedBaseCount });
+        }
+      }
+      if (
+        /(?:تین فرض|چار فرض|پانچ فرض|چھ فرض|سات فرض|فرایض یہ ہیں)/.test(
+          chunk.normText
+        ) &&
+        baseRoots.some((r) => /فرض|فرایض/.test(r))
+      ) {
+        bonus += 22;
+      }
+
+      const totalScore = score * coverageBoost + headingBoost + topicBoost + bonus;
+      scoredPassages.push({
+        chunk,
+        score: totalScore,
+        matchedRoots,
+        matchedBaseCount,
+      });
     }
 
     scoredPassages.sort((a, b) => b.score - a.score);
@@ -532,7 +702,17 @@ class LocalBookIndex {
       return makeNotFound();
     }
 
-    const topChunks = scoredPassages.slice(0, 3).map((s) => s.chunk);
+    // Prioritize chunks from the winning folder so the answer stays cohesive
+    const winningFolderSlot = best.chunk.folderSlot;
+    const sameFolderChunks = scoredPassages
+      .filter((s) => s.chunk.folderSlot === winningFolderSlot)
+      .slice(0, 3)
+      .map((s) => s.chunk);
+    const topChunks =
+      sameFolderChunks.length > 0
+        ? sameFolderChunks
+        : scoredPassages.slice(0, 3).map((s) => s.chunk);
+
     const resolvedTopicId =
       rankedTopics[0] && rankedTopics[0].score >= 4.0
         ? rankedTopics[0].topic.id
@@ -548,7 +728,8 @@ class LocalBookIndex {
     const hadithRef = extractHadithRef(topChunks);
     const hissaNumber = resolvedTopic?.hissa ?? best.chunk.hissa ?? 1;
     const topicId = resolvedTopic?.id ?? best.chunk.topicId ?? 1;
-    const topicTitle = resolvedTopic?.title ?? best.chunk.heading ?? "عمومی مسئلہ";
+    const topicTitle =
+      resolvedTopic?.title ?? best.chunk.heading ?? "عمومی مسئلہ";
 
     return {
       found: true,
@@ -558,10 +739,11 @@ class LocalBookIndex {
       topicId,
       topicTitle,
       hissaNumber,
+      folderSlot: winningFolderSlot,
       answerSummary,
       quranVerse,
       hadithRef,
-      sourceLine: `ماخذ: موضوع نمبر ${topicId} (${topicTitle}) اور حصہ نمبر ${hissaNumber}`,
+      sourceLine: `ماخذ: فولڈر ${winningFolderSlot} · موضوع نمبر ${topicId} (${topicTitle}) اور حصہ نمبر ${hissaNumber}`,
     };
   }
 }

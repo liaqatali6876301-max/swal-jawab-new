@@ -44,7 +44,7 @@ const TOPIC_KEYWORDS_EXTRA: Record<number, string[]> = {
   41: ["پاک", "طہارت", "دھونا", "نجاست"],
   44: ["نماز", "فرضیت", "پانچ وقت", "رکعت"],
   50: ["شرائط نماز", "شرایط", "طہارت", "ستر عورت", "استقبال قبلہ", "نیت", "وقت"],
-  51: ["فرائض نماز", "تکبیر تحریمہ", "قیام", "قراءت", "رکوع", "سجدہ", "قعدہ اخیرہ"],
+  51: ["فرائض نماز", "ارکان نماز", "ارکان", "رکن", "تکبیر تحریمہ", "قیام", "قراءت", "رکوع", "سجدہ", "قعدہ اخیرہ"],
   52: ["واجبات نماز", "فاتحہ", "سورت", "تشہد", "وتر", "قنوت"],
   53: ["نماز کا طریقہ", "طریق", "پڑھنے کا طریقہ", "رکعت"],
   56: ["امامت", "امام", "مقتدی", "قراءت"],
@@ -104,14 +104,20 @@ function cleanBookRaw(raw: string): string {
   return unstickGluedUrdu(normalized);
 }
 
+function hasWholeWords(haystackNorm: string, needleNorm: string): boolean {
+  const hayTokens = new Set(haystackNorm.split(" ").filter(Boolean));
+  const needleTokens = needleNorm.split(" ").filter(Boolean);
+  if (needleTokens.length === 0) return false;
+  return needleTokens.every((nt) => hayTokens.has(nt));
+}
+
 function detectTopicHeadingMatch(
   rawLine: string,
   lineNorm: string,
-  currentHissa: number,
+  currentTopic: BaharTopicEntry,
   enrichedTopics: BaharTopicEntry[]
 ): BaharTopicEntry | null {
   if (!lineNorm || lineNorm.length > 75) return null;
-  // Ignore numbered list items (e.g., "۱۔ غسل۔") and normal prose sentences ending with full stop
   if (/^[۰-۹0-9]+\s*[۔.)]/.test(rawLine)) return null;
   if (rawLine.endsWith("۔") && lineNorm.split(" ").length <= 2) return null;
 
@@ -119,8 +125,9 @@ function detectTopicHeadingMatch(
   let bestScore = 0;
 
   for (const t of enrichedTopics) {
-    // Allow forward progression or small local shifts, never wild jumps back from later volumes
-    if (t.hissa + 1 < currentHissa) continue;
+    // Keep sequential volume progression: never jump more than 2 volumes forward or far backward
+    if (t.hissa + 1 < currentTopic.hissa) continue;
+    if (t.hissa > currentTopic.hissa + 2) continue;
 
     const cleanTitle = t.normTitle
       .replace(/ کا بیان$| کی فرضیت$| کی فضیلت$/g, "")
@@ -142,9 +149,9 @@ function detectTopicHeadingMatch(
         lineNorm.endsWith("کی اقسام") ||
         lineNorm.startsWith("عقاید متعلقہ")) &&
       cleanTitle.length >= 3 &&
-      lineNorm.includes(cleanTitle)
+      hasWholeWords(lineNorm, cleanTitle)
     ) {
-      const score = cleanTitle.length * 2;
+      const score = cleanTitle.length * 2 - Math.abs(t.hissa - currentTopic.hissa);
       if (score > bestScore) {
         bestScore = score;
         best = t;
@@ -224,7 +231,7 @@ export function buildBaharDataFromText(rawBookText: string): {
       const matchedTopic = detectTopicHeadingMatch(
         trimmed,
         lineNorm,
-        currentTopic.hissa,
+        currentTopic,
         enrichedTopics
       );
       if (matchedTopic) {

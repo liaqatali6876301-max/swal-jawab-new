@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, type User } from "firebase/auth";
-import { BookOpen, FolderLock, Mic, Search, Square } from "lucide-react";
+import { BookOpen, Folder, Mic, Search, Square } from "lucide-react";
 import { auth } from "./lib/firebase";
 import { recordQuestionInFirestore } from "./lib/questionsService";
 import { AnswerView } from "./components/AnswerView";
@@ -14,6 +14,7 @@ interface SpeechRecognitionAlternativeLike {
 }
 
 interface SpeechRecognitionResultLike {
+  isFinal?: boolean;
   0: SpeechRecognitionAlternativeLike;
 }
 
@@ -190,22 +191,7 @@ export default function App() {
     };
   }, []);
 
-  const handleToggleMic = () => {
-    setMicError(null);
-
-    if (isRecording) {
-      if (speechRecRef.current) {
-        try {
-          speechRecRef.current.stop();
-        } catch {
-          // Ignore
-        }
-        speechRecRef.current = null;
-      }
-      setIsRecording(false);
-      return;
-    }
-
+  const startSpeechRecognition = (langCode: string) => {
     const SpeechCtor = getSpeechRecognitionCtor();
     if (!SpeechCtor) {
       setMicError(
@@ -216,21 +202,38 @@ export default function App() {
 
     try {
       const rec = new SpeechCtor();
-      rec.lang = "ur-PK";
-      rec.interimResults = false;
+      rec.lang = langCode;
+      rec.interimResults = true;
       rec.maxAlternatives = 1;
       rec.continuous = false;
       speechRecRef.current = rec;
 
+      let submittedFinal = false;
+
       rec.onresult = (event) => {
-        const transcript = String(
-          event.results?.[0]?.[0]?.transcript ?? ""
-        ).trim();
+        let combined = "";
+        let hasFinal = false;
+        for (let i = 0; i < event.results.length; i++) {
+          const item = event.results[i];
+          combined += item?.[0]?.transcript ?? "";
+          if (item?.isFinal) {
+            hasFinal = true;
+          }
+        }
+        const transcript = combined.trim();
         if (transcript) {
-          setIsRecording(false);
-          speechRecRef.current = null;
           setQueryText(transcript);
-          void askQuestion(transcript);
+          if (hasFinal && !submittedFinal) {
+            submittedFinal = true;
+            setIsRecording(false);
+            try {
+              rec.stop();
+            } catch {
+              // Ignore
+            }
+            speechRecRef.current = null;
+            void askQuestion(transcript);
+          }
         }
       };
 
@@ -240,8 +243,12 @@ export default function App() {
         const code = event?.error;
         if (code === "not-allowed" || code === "audio-capture") {
           setMicError(
-            "مائیکروفون کی اجازت نہیں ملی۔ براہِ کرم براؤزر میں مائیک کی اجازت دیں۔"
+            "مائیکروفون کی اجازت نہیں ملی۔ براہِ کرم براؤزر میں مائیک کی اجازت (Allow) دیں۔"
           );
+          return;
+        }
+        if (code === "language-not-supported" && langCode === "ur-PK") {
+          startSpeechRecognition("ur");
           return;
         }
         if (code === "service-not-allowed" || code === "language-not-supported") {
@@ -269,6 +276,49 @@ export default function App() {
     }
   };
 
+  const handleToggleMic = async () => {
+    setMicError(null);
+
+    if (isRecording) {
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.stop();
+        } catch {
+          // Ignore
+        }
+        speechRecRef.current = null;
+      }
+      setIsRecording(false);
+      return;
+    }
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (!SpeechCtor) {
+      setMicError(
+        "اس براؤزر میں مائیکروفون سے اردو لکھنے کی سہولت دستیاب نہیں ہے، براہِ کرم سوال ٹائپ کریں۔"
+      );
+      return;
+    }
+
+    // Explicitly request microphone permission first so browsers/iframes prompt the user
+    if (
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === "function"
+    ) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((track) => track.stop());
+      } catch {
+        setMicError(
+          "مائیکروفون کی اجازت نہیں ملی۔ براہِ کرم براؤزر کے ایڈریس بار یا ترتیبات میں مائیک کو Allow کریں۔"
+        );
+        return;
+      }
+    }
+
+    startSpeechRecognition("ur-PK");
+  };
+
   return (
     <div className="min-h-screen w-full bg-[#FBF9F5] text-[#1C1917] flex flex-col">
       <header className="w-full bg-[#0F5132] text-white border-b-2 border-[#B4832C]">
@@ -287,10 +337,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setAdminOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#B4832C] hover:bg-[#996D22] text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+            aria-label="فولڈر"
+            className="inline-flex items-center justify-center p-2.5 rounded-lg bg-[#14633E] hover:bg-[#197349] border border-[#1F8252] text-[#A7E3B8] hover:text-white transition-colors shrink-0 cursor-pointer min-w-[40px] min-h-[40px]"
           >
-            <FolderLock className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Admin</span>
+            <Folder className="w-5 h-5 shrink-0" aria-hidden="true" />
           </button>
         </div>
       </header>
@@ -332,7 +382,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={handleToggleMic}
+                  onClick={() => void handleToggleMic()}
                   disabled={loading}
                   aria-label={isRecording ? "ریکارڈنگ بند کریں" : "مائیک سے سوال بولیں"}
                   title={isRecording ? "ریکارڈنگ بند کریں" : "مائیک سے سوال بولیں"}
@@ -360,7 +410,7 @@ export default function App() {
             </form>
 
             <p className="mt-3 text-xs sm:text-sm text-[#57534E] leading-relaxed">
-              اوپر ایڈمن فولڈر موجود ہے، اور یہاں سے براہِ راست اپنا سوال لکھ کر یا بول کر جواب پائیں — انٹرنیٹ کا ہونا لازمی ہے۔
+              یہاں سے براہِ راست اپنا سوال لکھ کر یا بول کر جواب پائیں — انٹرنیٹ کا ہونا لازمی ہے۔
             </p>
 
             {isRecording && (

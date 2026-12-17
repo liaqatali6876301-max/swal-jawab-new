@@ -3,8 +3,13 @@ import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
-import { bookIndex, cleanQuestionText } from "./server/bookIndex.ts";
+import {
+  bookIndex,
+  cleanQuestionText,
+  MAX_PDF_FOLDERS,
+} from "./server/bookIndex.ts";
 import { writeBaharDataJsFile } from "./server/buildBaharData.ts";
+import { extractTextFromPdfBuffer } from "./server/pdfExtractor.ts";
 import { TOPICS } from "./server/topics.ts";
 
 const PORT = 3000;
@@ -77,6 +82,10 @@ function isValidAdminToken(authHeader: string | undefined): boolean {
 
 async function startServer() {
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader("Permissions-Policy", "microphone=*");
+    next();
+  });
   app.use(express.json({ limit: "25mb" }));
 
   // Block public direct access to raw book text and local data files
@@ -136,6 +145,7 @@ async function startServer() {
       authenticated,
       needsSetup: needsAdminSetup(),
       bookStatus: authenticated ? bookIndex.getStatus() : undefined,
+      folders: authenticated ? bookIndex.getFolders() : undefined,
     });
   });
 
@@ -178,6 +188,7 @@ async function startServer() {
       res.json({
         token,
         bookStatus: bookIndex.getStatus(),
+        folders: bookIndex.getFolders(),
       });
     } catch (err) {
       console.error("Admin setup error:", err);
@@ -207,6 +218,7 @@ async function startServer() {
     res.json({
       token,
       bookStatus: bookIndex.getStatus(),
+      folders: bookIndex.getFolders(),
     });
   });
 
@@ -216,6 +228,118 @@ async function startServer() {
       adminSessions.delete(auth.slice(7).trim());
     }
     res.json({ ok: true });
+  });
+
+  app.post(
+    "/api/admin/upload-folder",
+    express.raw({
+      type: [
+        "application/pdf",
+        "text/plain",
+        "application/octet-stream",
+      ],
+      limit: "80mb",
+    }),
+    async (req, res) => {
+      if (!isValidAdminToken(req.headers.authorization)) {
+        res.status(401).json({ error: "صرف ایڈمن کتاب یا PDF اپ لوڈ کر سکتا ہے۔" });
+        return;
+      }
+
+      const slotParam = Number(req.query?.slot ?? req.headers["x-folder-slot"] ?? 1);
+      if (
+        !Number.isInteger(slotParam) ||
+        slotParam < 1 ||
+        slotParam > MAX_PDF_FOLDERS
+      ) {
+        res.status(400).json({ error: "فولڈر نمبر 1 سے 5 کے درمیان منتخب کریں۔" });
+        return;
+      }
+
+      const rawHeaderName = String(req.headers["x-file-name"] ?? "document.pdf");
+      let fileName = rawHeaderName;
+      try {
+        fileName = decodeURIComponent(rawHeaderName);
+      } catch {
+        fileName = rawHeaderName;
+      }
+      fileName = path.basename(fileName).slice(0, 120) || `folder_${slotParam}.pdf`;
+
+      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (bodyBuf.length < 32) {
+        res.status(400).json({ error: "اپ لوڈ کی گئی فائل خالی یا نامکمل ہے۔" });
+        return;
+      }
+
+      const lowerName = fileName.toLowerCase();
+      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+      const isPdf =
+        lowerName.endsWith(".pdf") ||
+        contentType.includes("application/pdf") ||
+        bodyBuf.subarray(0, 5).toString("ascii") === "%PDF-";
+
+      try {
+        let extractedText = "";
+        if (isPdf) {
+          const pdfResult = await extractTextFromPdfBuffer(bodyBuf);
+          extractedText = pdfResult.text;
+        } else {
+          extractedText = bodyBuf.toString("utf8");
+        }
+
+        if (extractedText.trim().length < 50) {
+          res.status(400).json({
+            error:
+              "اس PDF یا فائل سے پڑھنے کے قابل اردو/ٹیکسٹ متن نہیں مل سکا۔ براہِ کرم ایسی PDF اپ لوڈ کریں جس میں ٹیکسٹ موجود ہو۔",
+          });
+          return;
+        }
+
+        const folderMeta = await bookIndex.saveFolderFromText(
+          slotParam,
+          fileName,
+          isPdf ? "pdf" : "txt",
+          extractedText
+        );
+
+        res.json({
+          ok: true,
+          folder: folderMeta,
+          bookStatus: bookIndex.getStatus(),
+          folders: bookIndex.getFolders(),
+        });
+      } catch (err) {
+        console.error("Failed to process folder upload:", err);
+        res.status(500).json({
+          error: "PDF یا ٹیکسٹ فائل محفوظ کرنے میں خرابی ہوئی۔",
+        });
+      }
+    }
+  );
+
+  app.delete("/api/admin/folder/:slot", async (req, res) => {
+    if (!isValidAdminToken(req.headers.authorization)) {
+      res.status(401).json({ error: "صرف ایڈمن فولڈر تبدیل کر سکتا ہے۔" });
+      return;
+    }
+
+    const slot = Number(req.params.slot);
+    if (!Number.isInteger(slot) || slot < 1 || slot > MAX_PDF_FOLDERS) {
+      res.status(400).json({ error: "غلط فولڈر نمبر۔" });
+      return;
+    }
+
+    try {
+      await bookIndex.clearFolderSlot(slot);
+      res.json({
+        ok: true,
+        bookStatus: bookIndex.getStatus(),
+        folders: bookIndex.getFolders(),
+      });
+    } catch (err) {
+      console.error("Failed to clear folder slot:", err);
+      res.status(500).json({ error: "فولڈر صاف کرنے میں خرابی ہوئی۔" });
+    }
   });
 
   app.post("/api/admin/upload-book", async (req, res) => {
@@ -236,10 +360,11 @@ async function startServer() {
       ensureDataDir();
       fs.writeFileSync(UPLOADED_BOOK_FILE, content, "utf8");
       writeBaharDataJsFile(content);
-      await bookIndex.reload();
+      await bookIndex.saveFolderFromText(1, "uploaded_book.txt", "txt", content);
       res.json({
         ok: true,
         bookStatus: bookIndex.getStatus(),
+        folders: bookIndex.getFolders(),
       });
     } catch (err) {
       console.error("Failed to save uploaded book:", err);

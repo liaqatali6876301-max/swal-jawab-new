@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  FileText,
+  Folder,
   Loader2,
   Lock,
   LogOut,
@@ -21,6 +23,7 @@ import {
 import type {
   AdminStatusResponse,
   BookStatus,
+  FolderSlotMeta,
   QuestionRecord,
   TopicItem,
 } from "../types";
@@ -52,7 +55,8 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [bookStatus, setBookStatus] = useState<BookStatus | null>(null);
-  const [uploadingBook, setUploadingBook] = useState(false);
+  const [folders, setFolders] = useState<FolderSlotMeta[]>([]);
+  const [uploadingSlot, setUploadingSlot] = useState<number | null>(null);
   const [uploadMessage, setUploadMessage] = useState<string | null>(null);
 
   const [questions, setQuestions] = useState<QuestionRecord[]>([]);
@@ -80,6 +84,9 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
         setNeedsSetup(Boolean(data.needsSetup));
         if (data.authenticated && data.bookStatus) {
           setBookStatus(data.bookStatus);
+        }
+        if (data.authenticated && Array.isArray(data.folders)) {
+          setFolders(data.folders);
         }
       } catch {
         // Ignore transient status fetch failure
@@ -177,6 +184,7 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
       const payload = (await res.json()) as {
         token?: string;
         bookStatus?: BookStatus;
+        folders?: FolderSlotMeta[];
         error?: string;
         needsSetup?: boolean;
       };
@@ -190,6 +198,7 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
       setNeedsSetup(false);
       setPasscode("");
       if (payload.bookStatus) setBookStatus(payload.bookStatus);
+      if (Array.isArray(payload.folders)) setFolders(payload.folders);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "لاگ ان ناکام رہا۔");
     } finally {
@@ -206,50 +215,94 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
     }
     setAdminToken(null);
     setQuestions([]);
+    setFolders([]);
     setUploadMessage(null);
   };
 
-  const handleBookFileChange = async (
+  const handleFolderFileChange = async (
+    slot: number,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !adminToken) return;
 
-    if (!file.name.toLowerCase().endsWith(".txt")) {
-      setUploadMessage("براہِ کرم صرف .txt ٹیکسٹ فائل منتخب کریں۔");
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith(".pdf") && !lower.endsWith(".txt")) {
+      setUploadMessage("براہِ کرم صرف .pdf یا .txt فائل منتخب کریں۔");
       return;
     }
 
-    setUploadingBook(true);
+    setUploadingSlot(slot);
     setUploadMessage(null);
 
     try {
-      const textContent = await file.text();
-      const res = await fetch("/api/admin/upload-book", {
+      const contentType = lower.endsWith(".pdf")
+        ? "application/pdf"
+        : "text/plain";
+      const res = await fetch(`/api/admin/upload-folder?slot=${slot}`, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": contentType,
+          "X-File-Name": encodeURIComponent(file.name),
+          "X-Folder-Slot": String(slot),
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify({ content: textContent }),
+        body: file,
       });
+
       const payload = (await res.json()) as {
         ok?: boolean;
         bookStatus?: BookStatus;
+        folders?: FolderSlotMeta[];
         error?: string;
       };
+
       if (!res.ok || !payload.ok) {
         throw new Error(payload.error || "فائل اپ لوڈ نہیں ہو سکی۔");
       }
+
       if (payload.bookStatus) setBookStatus(payload.bookStatus);
-      setUploadMessage("کتاب کی نئی ٹیکسٹ فائل کامیابی سے اپ لوڈ اور فعال ہو گئی۔");
+      if (Array.isArray(payload.folders)) setFolders(payload.folders);
+      setUploadMessage(
+        `فولڈر ${slot} میں "${file.name}" کامیابی سے محفوظ اور فعال ہو گئی۔`
+      );
     } catch (err) {
       setUploadMessage(
         err instanceof Error ? err.message : "فائل اپ لوڈ کرنے میں خرابی ہوئی۔"
       );
     } finally {
-      setUploadingBook(false);
+      setUploadingSlot(null);
+    }
+  };
+
+  const handleClearFolder = async (slot: number) => {
+    if (!adminToken) return;
+    setUploadingSlot(slot);
+    setUploadMessage(null);
+    try {
+      const res = await fetch(`/api/admin/folder/${slot}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        bookStatus?: BookStatus;
+        folders?: FolderSlotMeta[];
+        error?: string;
+      };
+      if (!res.ok || !payload.ok) {
+        throw new Error(payload.error || "فولڈر صاف نہیں ہو سکا۔");
+      }
+      if (payload.bookStatus) setBookStatus(payload.bookStatus);
+      if (Array.isArray(payload.folders)) setFolders(payload.folders);
+      setUploadMessage(`فولڈر ${slot} صاف کر دیا گیا ہے۔`);
+    } catch (err) {
+      setUploadMessage(
+        err instanceof Error ? err.message : "فولڈر صاف کرنے میں خرابی ہوئی۔"
+      );
+    } finally {
+      setUploadingSlot(null);
     }
   };
 
@@ -370,39 +423,112 @@ export function AdminPanel({ open, onClose, firebaseUser }: AdminPanelProps) {
             </form>
           ) : (
             <>
-              <section className="bg-white border border-[#E7E2D8] rounded-xl p-5 sm:p-6 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div>
-                    <h3 className="text-lg font-bold text-[#0F5132]">
-                      کتاب کی ٹیکسٹ فائل (.txt) اپ لوڈ کریں
-                    </h3>
-                    <p className="text-sm text-[#57534E] mt-1">
-                      عام صارف اس فائل کو نہ دیکھ سکتا ہے اور نہ ڈاؤن لوڈ کر سکتا ہے۔ صرف جوابات اسی متن سے دیے جاتے ہیں۔
+              <section className="bg-white border border-[#E7E2D8] rounded-xl p-5 sm:p-6 space-y-5">
+                <div>
+                  <h3 className="text-lg font-bold text-[#0F5132]">
+                    ۵ پی ڈی ایف / کتاب فولڈرز (PDF Folders)
+                  </h3>
+                  <p className="text-sm text-[#57534E] mt-1 leading-relaxed">
+                    ان ۵ فولڈرز میں الگ الگ PDF یا ٹیکسٹ فائلیں محفوظ کی جا سکتی ہیں۔ صارف جب سوال پوچھے گا تو نظام ان ۵ میں سے جس فولڈر میں بھی سب سے درست جواب ہوگا وہاں سے جواب تلاش کر کے دے گا۔
+                  </p>
+                  {bookStatus && (
+                    <p className="text-xs text-[#855E1A] mt-2 tabular-nums">
+                      فعال فولڈرز: {bookStatus.activeFolders ?? 1} / 5 · کل دستیاب حصے: {bookStatus.chunkCount}
                     </p>
-                    {bookStatus && (
-                      <p className="text-xs text-[#855E1A] mt-2 tabular-nums">
-                        موجودہ ماخذ: {bookStatus.source === "uploaded" ? "ایڈمن کی اپ لوڈ کردہ فائل" : "مرکزی کتاب"} · کل حصے: {bookStatus.chunkCount}
-                      </p>
-                    )}
-                  </div>
+                  )}
+                </div>
 
-                  <label className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F5132] hover:bg-[#0B3D25] text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px]">
-                    {uploadingBook ? (
-                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Upload className="w-4 h-4" aria-hidden="true" />
-                    )}
-                    <span>
-                      {uploadingBook ? "اپ لوڈ ہو رہا ہے..." : "نئی .txt فائل منتخب کریں"}
-                    </span>
-                    <input
-                      type="file"
-                      accept=".txt,text/plain"
-                      onChange={handleBookFileChange}
-                      disabled={uploadingBook}
-                      className="sr-only"
-                    />
-                  </label>
+                <div className="grid grid-cols-1 gap-3">
+                  {(folders.length > 0
+                    ? folders
+                    : [1, 2, 3, 4, 5].map((slot) => ({
+                        slot,
+                        label: `فولڈر ${slot}`,
+                        fileName: null,
+                        fileType: null,
+                        passageCount: 0,
+                        isDefault: false,
+                        uploadedAt: null,
+                      }))
+                  ).map((folder) => {
+                    const isBusy = uploadingSlot === folder.slot;
+                    const hasFile = Boolean(folder.fileName);
+
+                    return (
+                      <div
+                        key={folder.slot}
+                        className="border border-stone-200 rounded-xl p-4 bg-[#FBF9F5] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-lg bg-[#0F5132] text-white flex items-center justify-center shrink-0">
+                            {hasFile ? (
+                              <FileText className="w-5 h-5 text-[#E5C158]" aria-hidden="true" />
+                            ) : (
+                              <Folder className="w-5 h-5 text-white/80" aria-hidden="true" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-sm sm:text-base text-[#1C1917]">
+                                {folder.label}
+                              </span>
+                              <span
+                                className={`text-xs px-2 py-0.5 rounded-md ${
+                                  hasFile
+                                    ? "bg-[#0F5132]/10 text-[#0F5132] font-medium"
+                                    : "bg-stone-200/70 text-[#57534E]"
+                                }`}
+                              >
+                                {hasFile ? "فعال" : "خالی"}
+                              </span>
+                            </div>
+                            <p className="text-xs sm:text-sm text-[#57534E] mt-0.5 truncate">
+                              {folder.fileName
+                                ? `${folder.fileName} (${folder.passageCount} حصے)`
+                                : "کوئی PDF یا فائل اپ لوڈ نہیں کی گئی"}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <label className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#0F5132] hover:bg-[#0B3D25] text-white text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer min-h-[38px]">
+                            {isBusy ? (
+                              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Upload className="w-4 h-4" aria-hidden="true" />
+                            )}
+                            <span>
+                              {isBusy
+                                ? "اپ لوڈ ہو رہا ہے..."
+                                : hasFile
+                                ? "فائل بدلیں (PDF / TXT)"
+                                : "PDF / TXT اپ لوڈ کریں"}
+                            </span>
+                            <input
+                              type="file"
+                              accept=".pdf,.txt,application/pdf,text/plain"
+                              onChange={(e) => void handleFolderFileChange(folder.slot, e)}
+                              disabled={uploadingSlot !== null}
+                              className="sr-only"
+                            />
+                          </label>
+
+                          {hasFile && !folder.isDefault && (
+                            <button
+                              type="button"
+                              onClick={() => void handleClearFolder(folder.slot)}
+                              disabled={uploadingSlot !== null}
+                              title="فولڈر صاف کریں"
+                              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 text-xs font-medium transition-colors cursor-pointer min-h-[38px]"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>حذف</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
 
                 {uploadMessage && (

@@ -29,13 +29,25 @@ export interface QuestionRecord extends AnswerPayload {
   lastAskedAtMs: number;
 }
 
+export interface FolderSlotMeta {
+  slot: number;
+  label: string;
+  fileName: string | null;
+  fileType: "pdf" | "txt" | "builtin" | null;
+  passageCount: number;
+  isDefault: boolean;
+  uploadedAt: string | null;
+}
+
 export interface BookStatus {
   source: string;
   chunkCount: number;
+  activeFolders?: number;
 }
 
 export interface AdminStatusResponse {
   authenticated: boolean;
   needsSetup: boolean;
   bookStatus?: BookStatus;
+  folders?: FolderSlotMeta[];
 }
