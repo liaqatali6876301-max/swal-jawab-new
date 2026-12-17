@@ -1,0 +1,116 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'la4997172@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidQuestionSchema(data) {
+      return data.keys().hasAll([
+        'questionText',
+        'normalizedKey',
+        'topicId',
+        'topicTitle',
+        'hissaNumber',
+        'answerSummary',
+        'quranVerse',
+        'hadithRef',
+        'sourceLine',
+        'askCount',
+        'approved',
+        'createdAt',
+        'lastAskedAt'
+      ]) && data.keys().hasOnly([
+        'questionText',
+        'normalizedKey',
+        'topicId',
+        'topicTitle',
+        'hissaNumber',
+        'answerSummary',
+        'quranVerse',
+        'hadithRef',
+        'sourceLine',
+        'askCount',
+        'approved',
+        'createdAt',
+        'lastAskedAt'
+      ]) &&
+      data.questionText is string && data.questionText.size() >= 2 && data.questionText.size() <= 500 &&
+      data.normalizedKey is string && data.normalizedKey.size() >= 2 && data.normalizedKey.size() <= 500 &&
+      data.topicId is int && data.topicId >= 1 && data.topicId <= 304 &&
+      data.topicTitle is string && data.topicTitle.size() >= 2 && data.topicTitle.size() <= 120 &&
+      data.hissaNumber is int && data.hissaNumber >= 1 && data.hissaNumber <= 20 &&
+      data.answerSummary is string && data.answerSummary.size() >= 2 && data.answerSummary.size() <= 4000 &&
+      data.quranVerse is string && data.quranVerse.size() <= 1500 &&
+      data.hadithRef is string && data.hadithRef.size() <= 2000 &&
+      data.sourceLine is string && data.sourceLine.size() >= 2 && data.sourceLine.size() <= 200 &&
+      data.askCount is int && data.askCount >= 1 &&
+      data.approved is bool &&
+      data.createdAt is timestamp &&
+      data.lastAskedAt is timestamp;
+    }
+
+    match /test/connection {
+      allow get: if true;
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    match /questions/{questionId} {
+      allow get: if isValidId(questionId);
+      allow list: if existing().approved == true || isAdmin();
+
+      allow create: if isValidId(questionId) &&
+        isValidQuestionSchema(incoming()) &&
+        incoming().askCount == 1 &&
+        incoming().approved == false &&
+        incoming().createdAt == request.time &&
+        incoming().lastAskedAt == request.time;
+
+      allow update: if isValidId(questionId) &&
+        isValidQuestionSchema(incoming()) && (
+          (isAdmin() &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().normalizedKey == existing().normalizedKey
+          ) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['askCount', 'lastAskedAt']) &&
+            incoming().askCount == existing().askCount + 1 &&
+            incoming().lastAskedAt == request.time &&
+            incoming().createdAt == existing().createdAt
+          )
+        );
+
+      allow delete: if isValidId(questionId) && isAdmin();
+    }
+  }
+}

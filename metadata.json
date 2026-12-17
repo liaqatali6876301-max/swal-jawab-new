@@ -1,0 +1,6 @@
+{
+  "name": "بہارِ شریعت — سوال جواب",
+  "description": "بہارِ شریعت کے تمام موضوعات پر سادہ اور آسان اردو میں سوال و جواب",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

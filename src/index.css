@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Noto Nastaliq Urdu", "Noto Naskh Arabic", serif;
+    --font-body: "Noto Naskh Arabic", system-ui, -apple-system, sans-serif;
+  }
+
+  html {
+    font-family: var(--font-body);
+    direction: rtl;
+  }
+
+  body {
+    background-color: #fbf9f5;
+    color: #1c1917;
+    font-family: var(--font-body);
+  }
+}
+
+.font-urdu-display {
+  font-family: var(--font-display);
+}
+
+.font-urdu-body {
+  font-family: var(--font-body);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "entities": {
+    "QuestionRecord": {
+      "title": "QuestionRecord",
+      "description": "A collected Urdu question mapped to one of the 304 Bahar-e-Shariat topics, tracking ask count, timestamps, structured answer fields, and admin approval status.",
+      "type": "object",
+      "properties": {
+        "questionText": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 500
+        },
+        "normalizedKey": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 500
+        },
+        "topicId": {
+          "type": "integer"
+        },
+        "topicTitle": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "hissaNumber": {
+          "type": "integer"
+        },
+        "answerSummary": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 4000
+        },
+        "quranVerse": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "hadithRef": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "sourceLine": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200
+        },
+        "askCount": {
+          "type": "integer"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastAskedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "questionText",
+        "normalizedKey",
+        "topicId",
+        "topicTitle",
+        "hissaNumber",
+        "answerSummary",
+        "quranVerse",
+        "hadithRef",
+        "sourceLine",
+        "askCount",
+        "approved",
+        "createdAt",
+        "lastAskedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized admin user record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 180
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["email", "role"]
+    }
+  },
+  "firestore": {
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionRecord" },
+      "description": "Collected Urdu questions deduplicated by normalized key, with topic mapping, ask count, and approval status."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role records."
+    }
+  }
+}
